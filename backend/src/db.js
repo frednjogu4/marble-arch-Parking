@@ -516,50 +516,59 @@ const DEFAULT_PACKAGES = [
 async function seed(db) {
   const now = new Date().toISOString();
   const roleCount = db.prepare('SELECT COUNT(*) c FROM roles').get().c;
-  if (roleCount > 0) return; // already seeded
+  if (roleCount > 0) return; // already seeded — never re-seed or touch existing accounts
 
-  // Never create a production administrator with a public default password.
+  // Only evaluated on the genuinely-fresh path above: an existing database
+  // returns here and NEVER requires SEED_ADMIN_PASSWORD again. Never create
+  // a production administrator with a public default password.
   if (process.env.NODE_ENV === 'production' && (!process.env.SEED_ADMIN_PASSWORD || process.env.SEED_ADMIN_PASSWORD.length < 12 || process.env.SEED_ADMIN_PASSWORD === 'Admin@123')) {
     throw new Error('Set SEED_ADMIN_PASSWORD to a strong password of at least 12 characters before initializing a production database.');
   }
 
-  const insRole = db.prepare('INSERT INTO roles (name, description, created_at) VALUES (?,?,?)');
-  const insPerm = db.prepare('INSERT INTO permissions (code, description) VALUES (?,?)');
-  const insRP = db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?,?)');
-  const roleIds = {};
-  for (const name of Object.keys(ROLE_PERMS)) {
-    const r = insRole.run(name, name, now);
-    roleIds[name] = Number(r.lastInsertRowid);
-  }
-  const permIds = {};
-  for (const [code, desc] of PERMISSIONS) {
-    const r = insPerm.run(code, desc);
-    permIds[code] = Number(r.lastInsertRowid);
-  }
-  for (const [role, codes] of Object.entries(ROLE_PERMS)) {
-    const list = codes.includes('*') ? PERMISSIONS.map(p => p[0]) : codes;
-    for (const code of list) insRP.run(roleIds[role], permIds[code]);
-  }
-
-  // Default administrator (must change password on first login).
+  // bcrypt runs BEFORE the write transaction (better-sqlite3 transactions are
+  // synchronous). Concurrent startups (deploy overlap) then race inside ONE
+  // atomic transaction: a loser re-checks roles under the write lock and
+  // exits without changing anything.
   const adminHash = await hashPassword(process.env.SEED_ADMIN_PASSWORD || 'Admin@123');
-  db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,1,1,?,?)`).run(
-    'System Administrator', 'admin', 'admin@marblearchhotel.co.ke', '', adminHash, roleIds['Administrator'], now, now
-  );
-  // Labelled demo accounts for each operational role.
-  const demos = [
-    ['Demo Manager', 'manager', 'Manager'], ['Demo Controller', 'controller', 'Controller'],
-    ['Demo Supervisor', 'supervisor', 'Supervisor'], ['Demo Cashier', 'cashier', 'Cashier'],
-    ['Demo Attendant', 'attendant', 'Parking Attendant'], ['Demo Security', 'security', 'Security'],
-    ['Demo Accounts', 'accounts', 'Accounts']
-  ];
   const demoHash = process.env.NODE_ENV === 'production' ? null : await hashPassword('Demo@123');
-  const insUser = db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,1,1,?,?)`);
-  for (const [name, uname, role] of (demoHash ? demos : [])) {
-    insUser.run(name, uname, `${uname}@marblearchhotel.co.ke`, '', demoHash, roleIds[role], now, now);
-  }
+
+  const run = db.transaction(() => {
+    if (db.prepare('SELECT COUNT(*) c FROM roles').get().c > 0) return 'already-seeded';
+    const insRole = db.prepare('INSERT INTO roles (name, description, created_at) VALUES (?,?,?)');
+    const insPerm = db.prepare('INSERT INTO permissions (code, description) VALUES (?,?)');
+    const insRP = db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?,?)');
+    const roleIds = {};
+    for (const name of Object.keys(ROLE_PERMS)) {
+      const r = insRole.run(name, name, now);
+      roleIds[name] = Number(r.lastInsertRowid);
+    }
+    const permIds = {};
+    for (const [code, desc] of PERMISSIONS) {
+      const r = insPerm.run(code, desc);
+      permIds[code] = Number(r.lastInsertRowid);
+    }
+    for (const [role, codes] of Object.entries(ROLE_PERMS)) {
+      const list = codes.includes('*') ? PERMISSIONS.map(p => p[0]) : codes;
+      for (const code of list) insRP.run(roleIds[role], permIds[code]);
+    }
+
+    // Default administrator (must change password on first login).
+    db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,1,1,?,?)`).run(
+      'System Administrator', 'admin', 'admin@marblearchhotel.co.ke', '', adminHash, roleIds['Administrator'], now, now
+    );
+    // Labelled demo accounts for each operational role — NEVER in production.
+    const demos = [
+      ['Demo Manager', 'manager', 'Manager'], ['Demo Controller', 'controller', 'Controller'],
+      ['Demo Supervisor', 'supervisor', 'Supervisor'], ['Demo Cashier', 'cashier', 'Cashier'],
+      ['Demo Attendant', 'attendant', 'Parking Attendant'], ['Demo Security', 'security', 'Security'],
+      ['Demo Accounts', 'accounts', 'Accounts']
+    ];
+    const insUser = db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,1,1,?,?)`);
+    for (const [name, uname, role] of (demoHash ? demos : [])) {
+      insUser.run(name, uname, `${uname}@marblearchhotel.co.ke`, '', demoHash, roleIds[role], now, now);
+    }
 
   // Hotel settings defaults.
   db.prepare(`INSERT INTO hotel_settings (id, hotel_name, address, phones, email, website, registration_details,
@@ -605,8 +614,23 @@ async function seed(db) {
   db.prepare(`INSERT INTO promotions (name, kind, value, conditions, active, created_by, created_at, updated_at)
     VALUES (?,?,?,?,?,?,?,?)`).run('SAMPLE - Weekend 10% Off (inactive)', 'percentage', 10, '{}', 0, 1, now, now);
 
-  db.prepare(`INSERT INTO audit_logs (user_id, username, role, action, module, record_id, new_value, created_at)
-    VALUES (1,'admin','Administrator','seed','system','',?,?)`).run('Initial database seed completed', now);
+    db.prepare(`INSERT INTO audit_logs (user_id, username, role, action, module, record_id, new_value, created_at)
+      VALUES (1,'admin','Administrator','seed','system','',?,?)`).run('Initial database seed completed', now);
+    return 'seeded';
+  });
+
+  try {
+    return run();
+  } catch (e) {
+    // Lost a concurrent-startup race: another instance finished seeding first
+    // (UNIQUE constraint) — that instance's atomic transaction already
+    // committed, so treat it as success and change nothing.
+    if (/UNIQUE constraint failed/i.test(String(e.message || e))
+        && db.prepare('SELECT COUNT(*) c FROM roles').get().c > 0) {
+      return 'already-seeded';
+    }
+    throw e;
+  }
 }
 
 // Lightweight forward migration for existing DB files: CREATE TABLE IF NOT
