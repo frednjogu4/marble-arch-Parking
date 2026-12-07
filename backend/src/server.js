@@ -10,7 +10,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
 const { openDatabase } = require('./db');
-const { verifyToken, signToken, hashPassword, checkPassword, expandPermissions, PERMISSIONS, ROLE_PERMS } = require('./auth');
+const { verifyToken, signToken, hashPassword, checkPassword, expandPermissions, PERMISSIONS, ROLE_PERMS, validateProductionEnv } = require('./auth');
 const L = require('./lib');
 const { registerOpsRoutes } = require('./routes');
 
@@ -367,16 +367,20 @@ function createApp(db) {
 }
 
 async function main() {
-  if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32 || process.env.JWT_SECRET === 'dev-secret-CHANGE-ME')) {
-    throw new Error('Set JWT_SECRET to a long random secret of at least 32 characters in production.');
-  }
-  if (process.env.NODE_ENV === 'production' && (process.env.OPEN_ACCESS === 'true' || process.env.NO_LOGIN === 'true')) {
-    throw new Error('OPEN_ACCESS and NO_LOGIN must be disabled in production.');
-  }
+  validateProductionEnv();
   const db = await openDatabase(DB_PATH);
   const app = createApp(db);
   const port = Number(process.env.PORT || 4000);
-  app.listen(port, '0.0.0.0', () => console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`));
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`);
+    if (process.env.NODE_ENV === 'production') {
+      // Redacted confirmation only — secret values are never logged.
+      console.log('Production configuration validated: JWT_SECRET set (value hidden); OPEN_ACCESS/NO_LOGIN enforced; SEED_ADMIN_PASSWORD '
+        + (process.env.SEED_ADMIN_PASSWORD && process.env.SEED_ADMIN_PASSWORD.length >= 12
+          ? 'set'
+          : 'not set (only required to seed a brand-new database)'));
+    }
+  });
 }
 
 if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });

@@ -33,11 +33,17 @@ generated `JWT_SECRET` + `SEED_ADMIN_PASSWORD`.
 - `https://<your-service>.onrender.com/api/health` returns `{"ok":true,"db":"up",...}`
 - `/` shows the login page (NOT a JSON message)
 - `/api/dashboard` without login returns 401
+- Startup logs show `Production configuration validated: JWT_SECRET set (value hidden); ...`
+  (the log never prints the secret itself)
 - Restart the service → log in again → data you entered is still there (disk works)
 
 ## Troubleshooting
 | Symptom | Cause → fix |
 |---|---|
+| `Set JWT_SECRET to a long random secret of at least 32 characters in production` (process exits at startup) | `JWT_SECRET` missing, shorter than 32 chars, the dev value, or the unedited `.env.example` placeholder → Render → service → **Environment**: add `JWT_SECRET` (generate with `openssl rand -hex 32`), or redeploy through the Blueprint which auto-generates it. **If the service already boots with a valid secret, do NOT rotate it** — changing the secret invalidates every existing login token. Values are never logged by the app. |
+| `NODE_ENV must be set to "production" on Render` | `NODE_ENV` missing on the service → set `NODE_ENV=production` (guards are otherwise silently disabled) |
+| `OPEN_ACCESS and NO_LOGIN must be disabled in production` | Set both to `false` in the service environment, redeploy |
+| `Set SEED_ADMIN_PASSWORD ... before initializing a production database` | Only on first boot of a **new** database → set a strong 12+ char password; existing databases do not need it |
 | "Blueprint file render.yaml not found" | Wrong repo connected, or file missing → connect `marble-arch-Parking`, leave path empty |
 | 502 right after Apply | Build still running or failed → wait, then check Logs |
 | Data disappears after deploy | Disk not attached → check service has disk at `/data` |

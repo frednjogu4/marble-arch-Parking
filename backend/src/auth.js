@@ -120,8 +120,57 @@ function expandPermissions(roleName) {
   return perms.includes('*') ? ALL.slice() : perms.slice();
 }
 
+// JWT secret policy (see DEPLOY-RENDER.md):
+// - the secret comes ONLY from the JWT_SECRET environment variable;
+// - production refuses to start without a strong secret, and never signs or
+//   verifies with the development fallback (no silent generation, no rotation);
+// - the signing algorithm (HS256, default of jsonwebtoken) is unchanged.
+const DEV_FALLBACK_SECRET = 'dev-secret-CHANGE-ME';
+const EXAMPLE_SECRET_PLACEHOLDER = 'replace-with-a-long-random-secret';
+const JWT_SECRET_ERROR = 'Set JWT_SECRET to a long random secret of at least 32 characters in production.';
+
+function isAcceptableProductionSecret(secret) {
+  return typeof secret === 'string'
+    && secret.length >= 32
+    && secret !== DEV_FALLBACK_SECRET
+    && secret !== EXAMPLE_SECRET_PLACEHOLDER;
+}
+
+// Problems are reported by variable NAME only — never by value.
+function productionEnvProblems() {
+  const problems = [];
+  if (!isAcceptableProductionSecret(process.env.JWT_SECRET)) problems.push(JWT_SECRET_ERROR);
+  if (process.env.OPEN_ACCESS === 'true' || process.env.NO_LOGIN === 'true') {
+    problems.push('OPEN_ACCESS and NO_LOGIN must be disabled in production.');
+  }
+  return problems;
+}
+
+// One-pass validation of every required production flag so a single restart
+// reports ALL misconfigurations instead of one per deploy.
+function validateProductionEnv() {
+  if (process.env.RENDER && process.env.NODE_ENV !== 'production') {
+    throw new Error('NODE_ENV must be set to "production" on Render — without it the JWT_SECRET and access guards are silently disabled.');
+  }
+  if (process.env.NODE_ENV !== 'production') return;
+  const problems = productionEnvProblems();
+  if (problems.length) {
+    throw new Error(
+      'Production configuration invalid (fix these environment variables; never hard-code them):\n- '
+      + problems.join('\n- ')
+    );
+  }
+}
+
+function secretForTokens() {
+  if (process.env.NODE_ENV === 'production' && !isAcceptableProductionSecret(process.env.JWT_SECRET)) {
+    throw new Error(JWT_SECRET_ERROR);
+  }
+  return process.env.JWT_SECRET || DEV_FALLBACK_SECRET;
+}
+
 function signToken(user) {
-  const secret = process.env.JWT_SECRET || 'dev-secret-CHANGE-ME';
+  const secret = secretForTokens();
   return jwt.sign(
     { sub: user.id, username: user.username, role: user.role_name },
     secret,
@@ -130,8 +179,7 @@ function signToken(user) {
 }
 
 function verifyToken(token) {
-  const secret = process.env.JWT_SECRET || 'dev-secret-CHANGE-ME';
-  return jwt.verify(token, secret);
+  return jwt.verify(token, secretForTokens());
 }
 
 async function hashPassword(plain) {
@@ -145,5 +193,6 @@ async function checkPassword(plain, hash) {
 module.exports = {
   PERMISSIONS, ROLE_PERMS, ALL,
   roleHasPermission, expandPermissions,
-  signToken, verifyToken, hashPassword, checkPassword
+  signToken, verifyToken, hashPassword, checkPassword,
+  isAcceptableProductionSecret, productionEnvProblems, validateProductionEnv
 };
