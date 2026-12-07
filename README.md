@@ -201,6 +201,15 @@ npm --prefix frontend run build
 #    Healthcheck: GET /api/health
 ```
 
+**Render environment variables** come from the service dashboard (the Blueprint
+already sets `DB_PATH`, `NODE_ENV`, `OPEN_ACCESS`, `NO_LOGIN`, and generates
+`JWT_SECRET` + `SEED_ADMIN_PASSWORD` — copy `SEED_ADMIN_PASSWORD` from the
+dashboard to log in on first boot). Anything else in `backend/.env.example`
+(such as `MPESA_*` Daraja credentials, `SEED_ADMIN_USERNAME`) must be added
+manually as env vars in Render; without them the app still runs and M-Pesa
+stays reported as `manual`/unverified. On Railway, mount the volume at `/data`
+the same way and set the same variables.
+
 Requirements: Node.js 20+. The zip ships **without** `node_modules/`, `frontend/dist/`,
 `backend/data/*.db` and `backend/.env` — install, configure from `.env.example`, and
 a clean database seeds automatically.
