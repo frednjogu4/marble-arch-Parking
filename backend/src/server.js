@@ -20,7 +20,17 @@ function createApp(db) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
-  app.use(cors());
+  // CORS: the production UI is served by THIS same origin (static dist), so
+  // same-origin requests need no CORS headers at all. Production therefore
+  // sends NO cross-origin allowance unless the owner explicitly allow-lists
+  // origins via CORS_ORIGINS (comma-separated). Development stays open for
+  // local tooling (vite proxy is same-origin anyway).
+  const corsOriginList = String(process.env.CORS_ORIGINS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  const corsOpts = process.env.NODE_ENV === 'production'
+    ? (corsOriginList.length ? { origin: corsOriginList } : { origin: false })
+    : {};
+  app.use(cors(corsOpts));
   app.use(express.json({ limit: '2mb' }));
   app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 2000, standardHeaders: true, legacyHeaders: false }));
 
@@ -374,7 +384,7 @@ async function main() {
   const db = await openDatabase(DB_PATH);
   const app = createApp(db);
   const port = Number(process.env.PORT || 4000);
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`);
     if (process.env.NODE_ENV === 'production') {
       // Redacted confirmation only — secret values are never logged.
@@ -384,6 +394,25 @@ async function main() {
           : 'not set (only required to seed a brand-new database)'));
     }
   });
+
+  // Graceful shutdown: Render sends SIGTERM on deploys/scale-down. Stop
+  // accepting connections, close SQLite cleanly (DELETE journal is already
+  // crash-safe; this just avoids an abrupt kill), then exit. A 10s force
+  // exit guarantees the process never hangs a deploy.
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${sig} received: shutting down gracefully...`);
+    server.close(() => {
+      try { db.close(); } catch { /* already closed */ }
+      console.log('Shutdown complete: HTTP server and database closed.');
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 10000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });

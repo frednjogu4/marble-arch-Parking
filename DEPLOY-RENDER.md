@@ -16,8 +16,12 @@ Repo root `frednjogu4/marble-arch-Parking`, branch `main`, must contain:
 
 ## Start command (native services only — Blueprint/Docker ignores this)
 If the service was created manually (not through the Blueprint), set:
-- **Build Command:** `npm run build` (creates `frontend/dist`)
+- **Build Command:** `npm run build` (installs backend AND frontend dependencies
+  with `npm ci`, then creates `frontend/dist` — without the backend install the
+  Start Command dies with `Cannot find module 'express'`)
 - **Start Command:** `npm start` (repo root; equivalent: `npm --prefix backend start`)
+- **Health Check Path:** `/api/health` (must be set on manually-created services;
+  the Blueprint sets it automatically)
 
 Never use `./start.sh` on Render — it is a local dev helper that launches the
 Vite dev server and exits, so Render never sees a bound port
@@ -46,6 +50,74 @@ generated `JWT_SECRET` + `SEED_ADMIN_PASSWORD`.
 - Startup logs show `Production configuration validated: JWT_SECRET set (value hidden); ...`
   (the log never prints the secret itself)
 - Restart the service → log in again → data you entered is still there (disk works)
+
+## Reading Render's status honestly
+- **`update_failed` on the latest deploy ≠ service down, and "Deployed" on the
+  service ≠ latest code is live.** The service page shows the state of the last
+  *successful* deploy; the deploy list shows each attempt. A string of
+  `update_failed` entries after a "Deployed" badge means production is still
+  running the OLD build while every new build crashed (typically before
+  binding `$PORT` → `Port scan timed out`).
+- Never treat the badge as proof: confirm with (1) deploy list — latest entry
+  `live` for the expected commit SHA, (2) startup logs containing
+  `Starting Marble Arch Parking API ...` then `Production configuration validated: ...`,
+  (3) `GET /api/health` → `{"ok":true,"db":"up"}`.
+
+## Environment variables & environment groups (service level)
+Check **service → Environment** and, separately, any linked **environment
+group** — group values are inherited and can shadow/omit service values.
+Required names (values are secret, never paste them into tickets/chat):
+`JWT_SECRET` (≥32 chars; never rotate a working one), `NODE_ENV=production`,
+`OPEN_ACCESS=false`, `NO_LOGIN=false`, `DB_PATH=/data/parking.db`,
+`SEED_ADMIN_PASSWORD` (fresh DB only), `PORT` (Render injects), optional
+`MPESA_*`, optional `CORS_ORIGINS` (comma-separated allow-list; production
+sends no cross-origin CORS headers when unset — same-origin UI needs none).
+
+## Persistent storage — data location, backup, migration plan (OWNER APPROVAL REQUIRED)
+**Current risk:** the live service is on the **Free plan with no disk**, while
+production config expects `/data/parking.db`. Without a disk, the SQLite file
+lives on the container's ephemeral filesystem and **is destroyed on every
+deploy/restart**. The Free plan cannot attach a disk — a paid plan
+(Starter per `render.yaml`) + 1 GB disk is required. **Do not change plan or
+attach a disk without the owner's explicit approval (paid change).**
+
+Determining where records live today (Render Shell, read-only):
+```sh
+ls -la /data /app/backend/data ./backend/data 2>/dev/null
+node -e "const D=require('better-sqlite3');const p=process.env.DB_PATH||'backend/data/parking.db';const db=new D(p,{fileMustExist:true});for(const t of ['users','vehicles','parking_sessions','payments','audit_logs'])console.log(t,db.prepare('SELECT COUNT(*) c FROM '+t).get().c);console.log('integrity',db.pragma('integrity_check',{simple:true}));"
+```
+If the file is missing/0 bytes wherever you look, no production data exists yet
+(all deploys failed before first successful boot) — then there is nothing to
+migrate and the disk can be attached on the next deploy.
+
+Backup BEFORE any storage change (safe, non-destructive; run in shell):
+```sh
+node -e "const D=require('better-sqlite3');const db=new D(process.env.DB_PATH||'backend/data/parking.db',{fileMustExist:true});db.pragma('wal_checkpoint(TRUNCATE)');db.backup('/data/parking-backup-'+Date.now()+'.db').then(()=>console.log('backup ok'))"
+```
+Migration plan (only after owner approves the paid plan + disk):
+1. Attach 1 GB disk at `/data`; set `DB_PATH=/data/parking.db`.
+2. If a pre-existing DB was found in step 1: copy it to `/data/parking.db`
+   (keep the original in place until verified — never delete it first).
+3. Redeploy. Verify: startup log, `/api/health`, record counts match the
+   pre-migration counts exactly, `PRAGMA integrity_check` = `ok`,
+   `PRAGMA foreign_key_check` = empty.
+4. Rollback = detach nothing; restore the untouched original file / previous
+   deploy. Only after a full verification window may the old copy be removed.
+
+The app runs SQLite in `journal_mode=DELETE`, `synchronous=FULL`,
+`foreign_keys=ON` — one file, one writer; Render runs a single instance, which
+matches SQLite's single-writer requirement. Never run two instances against
+the same file.
+
+## Administrator recovery (no auth bypass, no credential exposure)
+- Normal path: a second account with `users.manage` uses
+  **Users → Reset password** (sets a temporary password + forces change at
+  next login; audited).
+- If NO administrator can log in: Render Shell →
+  `DB_PATH=/data/parking.db node backend/scripts/reset-user-password.js <username>`
+  — hidden prompt (never argv/logs), min 12 chars, bcrypt-stored, forces
+  change at next login, writes `password_reset_recovery` to audit_logs.
+  The script refuses to run if the database file does not exist.
 
 ## Troubleshooting
 | Symptom | Cause → fix |
