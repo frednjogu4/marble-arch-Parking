@@ -161,3 +161,16 @@ No test result in this report is inferred; each is from a run performed this ses
 - After the grant, `GET /user/installations/148721101/repositories` lists **8 repositories including `frednjogu4/marble-arch-cx-test`** — confirming the app-level authorization registered.
 - The sandbox's **active GitHub token still carries the pre-grant repository set** (`gh repo list` → 4 repos; REST/GraphQL/git access to `marble-arch-cx-test` → `403 Resource not accessible by integration`, retried after propagation delay).
 - **Required next step:** reconnect the GitHub connection in Arena (re-mints the token with the current repository selection) — then the cx-test audit/repair cycle (§9.12 plan B–D) executes immediately.
+
+---
+
+## Addendum 2 — production `JWT_SECRET` startup error (7 Dec 2026)
+
+**Error:** `Set JWT_SECRET to a long random secret of at least 32 characters in production.`
+
+- **Origin proven:** the message exists at exactly one source — `backend/src/server.js:371` (Node/Express `main()` production guard). Grep across the workspace finds no Flask/Gunicorn code carrying it; the `marble-arch-cx-test` (Flask) repo remains `403`-blocked, so no Flask-side claim is made.
+- **Meaning:** the guard fires only when `NODE_ENV=production` and `JWT_SECRET` is missing, shorter than 32 characters, or the dev value — so the failing Render service's environment **lacks a valid `JWT_SECRET`** (deduced from guard logic; the Render dashboard itself is unreachable from this sandbox).
+- **Repo fixes (commit `8934456`, pushed):** one-pass `validateProductionEnv()` reporting every misconfiguration by name (never value); refusal of the 33-character `.env.example` placeholder (previously passed the length-only check) and of the dev fallback in production; `signToken`/`verifyToken` hard-fail instead of silently using the dev secret (HS256/token format unchanged); refuse to run with guards disabled on Render (`RENDER` set, `NODE_ENV` not `production`); redacted startup confirmation log; `DEPLOY-RENDER.md` troubleshooting rows.
+- **Tests:** backend suite **36/36 pass** (4 new production tests). Runtime: missing-secret boot → exit 1 with the actionable message and no DB touched; valid-config boot → `Production configuration validated: JWT_SECRET set (value hidden)…`, `/api/health` 200, login issues an `HS256` token, `/api/auth/me` 200 with token, 401 without/with wrong password/tampered token, secret value absent from all logs.
+- **Owner action required (Render console):** set `JWT_SECRET` (≥32 chars, e.g. `openssl rand -hex 32`) in the service Environment **only if it is not already valid — never rotate a working secret** (all existing login tokens would be invalidated). Blueprint deploys (`render.yaml`) auto-generate it. Also confirm `NODE_ENV=production`, `OPEN_ACCESS=false`, `NO_LOGIN=false`.
+- **Deployment status: NOT deployed, NOT verified** — Render is outside this sandbox's network allowlist; no deploy was triggered. Production database untouched (smoke tests used `/tmp` databases only).
