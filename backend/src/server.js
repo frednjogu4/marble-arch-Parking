@@ -367,6 +367,9 @@ function createApp(db) {
 }
 
 async function main() {
+  // First log line of the process: if Render's logs never show this, the start
+  // command never reached backend/src/server.js (port-scan triage).
+  console.log(`Starting Marble Arch Parking API (NODE_ENV=${process.env.NODE_ENV || 'unset'}, PORT=${process.env.PORT || '4000 default'}, entry=backend/src/server.js)`);
   validateProductionEnv();
   const db = await openDatabase(DB_PATH);
   const app = createApp(db);

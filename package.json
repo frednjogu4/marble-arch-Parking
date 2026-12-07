@@ -4,6 +4,7 @@
   "description": "Marble Arch Hotel Nairobi - Parking Management System",
   "private": true,
   "scripts": {
+    "start": "node backend/src/server.js",
     "install:all": "npm --prefix backend install && npm --prefix frontend install",
     "dev:backend": "npm --prefix backend start",
     "dev:frontend": "npm --prefix frontend run dev",

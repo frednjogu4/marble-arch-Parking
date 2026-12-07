@@ -14,6 +14,16 @@ Repo root `frednjogu4/marble-arch-Parking`, branch `main`, must contain:
 `render.yaml`, `Dockerfile`, `start.sh`, `backend/`, `frontend/`, `supabase/`,
 `backend/.env.example`. Delete any `.zip` from the repo (bloat, not source).
 
+## Start command (native services only — Blueprint/Docker ignores this)
+If the service was created manually (not through the Blueprint), set:
+- **Build Command:** `npm run build` (creates `frontend/dist`)
+- **Start Command:** `npm start` (repo root; equivalent: `npm --prefix backend start`)
+
+Never use `./start.sh` on Render — it is a local dev helper that launches the
+Vite dev server and exits, so Render never sees a bound port
+("Port scan timed out"). The backend must be the main process; it listens on
+`0.0.0.0:$PORT` automatically (`PORT` is injected by Render).
+
 ## Step 2 — Render Blueprint
 1. dashboard.render.com → **New → Blueprint** → select `marble-arch-Parking`
 2. Leave **Blueprint Path empty** (defaults to `render.yaml` at root)
@@ -44,6 +54,8 @@ generated `JWT_SECRET` + `SEED_ADMIN_PASSWORD`.
 | `NODE_ENV must be set to "production" on Render` | `NODE_ENV` missing on the service → set `NODE_ENV=production` (guards are otherwise silently disabled) |
 | `OPEN_ACCESS and NO_LOGIN must be disabled in production` | Set both to `false` in the service environment, redeploy |
 | `Set SEED_ADMIN_PASSWORD ... before initializing a production database` | Only on first boot of a **new** database → set a strong 12+ char password; existing databases do not need it |
+| `Port scan timed out` | Render never saw the app bind `$PORT`. Check Logs for the first line `Starting Marble Arch Parking API (...)`: if it is absent, the Start Command never ran `backend/src/server.js` → set Start Command to `npm start`; if it is followed by the `JWT_SECRET` error, fix the environment variable (row above); never use `./start.sh` on Render |
+| "Missing script: start" | Start Command is `npm start` at the repo root — the root `package.json` must contain the `start` script (present in current repo) |
 | "Blueprint file render.yaml not found" | Wrong repo connected, or file missing → connect `marble-arch-Parking`, leave path empty |
 | 502 right after Apply | Build still running or failed → wait, then check Logs |
 | Data disappears after deploy | Disk not attached → check service has disk at `/data` |
