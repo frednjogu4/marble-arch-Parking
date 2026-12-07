@@ -62,7 +62,12 @@ Untouched by design: all business logic, payment flows, reports, `marble-arch-pa
 - **Engine settings (safe, inspected):** `journal_mode=DELETE`, `synchronous=FULL`, `foreign_keys=ON` — one self-consistent file, no WAL capture-loss failure mode; matches SQLite's single-writer requirement; Render runs one instance. **PASS**
 - **Migrations:** `migrate()` is additive-only (`CREATE TABLE IF NOT EXISTS` + guarded `ALTER ADD COLUMN` + permission sync) — backward compatible, non-destructive. **PASS** (no migration run in this repair — none needed).
 - **Backup/migration plan:** documented (sqlite `db.backup()` snippet, copy-then-verify-then-keep-original order, rollback = keep original + previous deploy). **No production backup taken — impossible without host access, and no production change was made.** **BLOCKED until owner grants shell access / performs steps.**
-- **Paid disk/plan change: NOT PERFORMED — stopped for owner approval (B4)** per the non-negotiable constraints.
+- **Paid disk/plan change: NOT PERFORMED — stopped for owner approval (B4).**
+  **Owner decision 2026-12-07: HOLD** (no plan/disk change for now). Consequence
+  accepted for the interim: the SQLite file remains on ephemeral storage, so
+  **any data written will be lost on every deploy/restart** — production-grade
+  durability is impossible until B4 is approved and applied. Until then, treat
+  the database as non-durable (no irreplaceable records).
 
 ## 5. Port & startup (Phase 5)
 
@@ -176,9 +181,9 @@ Untouched by design: all business logic, payment flows, reports, `marble-arch-pa
 | **B1** | Set **`JWT_SECRET`** (≥32 random chars, `openssl rand -hex 32`) in service Environment. **Never rotate an existing valid secret.** | Without it the process exits before binding (root cause R1) |
 | **B2** | Verify `NODE_ENV=production`, `OPEN_ACCESS=false`, `NO_LOGIN=false`, `DB_PATH` — and check any linked **environment group** separately (groups can omit/shadow values) | Guards silently off without `NODE_ENV`; open-access must stay disabled |
 | **B3** | Set **Health Check Path = `/api/health`** on the manually-created service | Manual services don't inherit the Blueprint's health check |
-| **B4** | **APPROVAL REQUIRED (paid):** upgrade to **Starter + attach 1 GB disk** at `/data`, set `DB_PATH=/data/parking.db`. Before moving any existing DB file: run the read-only inspection + `db.backup()` procedure in `DEPLOY-RENDER.md`; copy-verify-keep-original. **Without a disk, SQLite wipes on every deploy.** | Free plan cannot attach disks; non-negotiable data-protection stop |
-| **B5** | After B1–B4: **merge PR #3** (only then will auto-deploy run the fixed build) | Deploy gated on resolved blockers |
+| **B4** | **ON HOLD — owner decision 2026-12-07 (no paid change for now).** When ready: upgrade to **Starter + attach 1 GB disk** at `/data`, set `DB_PATH=/data/parking.db`; before moving any existing DB file run the read-only inspection + `db.backup()` procedure in `DEPLOY-RENDER.md` (copy-verify-keep-original). **Until then SQLite wipes on every deploy — treat the DB as non-durable.** | Free plan cannot attach disks; data-protection stop honoured |
+| **B5** | **Merge timing — owner decision 2026-12-07: merge AFTER owner confirms B1–B3 are set** in the Render dashboard (then merge PR #3 and verify per B6) | Deploy gated on resolved blockers |
 | **B6** | Post-deploy verification: deploy list shows `live` for the merge SHA; logs show breadcrumb → `Production configuration validated: JWT_SECRET set (value hidden)…`; `GET /api/health` 200; login works; record counts unchanged; no restart loop | Never trust the "Deployed" badge alone (R6) |
 | **B7** | Optional follow-ups: frontend test suite → then `react-router-dom@7`; CSP enablement; linter; disconnect/repair the failing Cloudflare Git integration; reconnect Arena GitHub (stale token, still blocks `marble-arch-cx-test` access) | Hygiene, not deploy blockers |
 
-**Deployment verdict: NOT DEPLOYED / NOT VERIFIED — deliberately.** All code-level blockers are fixed and evidenced; the remaining blockers are owner-side configuration and a paid-infrastructure approval that this repair is forbidden to perform on its own.
+**Deployment verdict: NOT DEPLOYED / NOT VERIFIED — deliberately.** All code-level blockers are fixed and evidenced. Owner decisions (2026-12-07): **B4 storage upgrade = HOLD** (interim data-durability risk accepted, documented above), **B5 = merge PR #3 only after B1–B3 are confirmed set** in the Render dashboard. Next checkpoint: owner reports B1–B3 done → merge → verify deploy/health/login per B6.
