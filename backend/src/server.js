@@ -10,7 +10,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
 const { openDatabase } = require('./db');
-const { verifyToken, signToken, hashPassword, checkPassword, expandPermissions, PERMISSIONS, ROLE_PERMS } = require('./auth');
+const { verifyToken, signToken, hashPassword, checkPassword, expandPermissions, PERMISSIONS, ROLE_PERMS, validateProductionEnv } = require('./auth');
 const L = require('./lib');
 const { registerOpsRoutes } = require('./routes');
 
@@ -20,7 +20,17 @@ function createApp(db) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
-  app.use(cors());
+  // CORS: the production UI is served by THIS same origin (static dist), so
+  // same-origin requests need no CORS headers at all. Production therefore
+  // sends NO cross-origin allowance unless the owner explicitly allow-lists
+  // origins via CORS_ORIGINS (comma-separated). Development stays open for
+  // local tooling (vite proxy is same-origin anyway).
+  const corsOriginList = String(process.env.CORS_ORIGINS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  const corsOpts = process.env.NODE_ENV === 'production'
+    ? (corsOriginList.length ? { origin: corsOriginList } : { origin: false })
+    : {};
+  app.use(cors(corsOpts));
   app.use(express.json({ limit: '2mb' }));
   app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 2000, standardHeaders: true, legacyHeaders: false }));
 
@@ -367,16 +377,42 @@ function createApp(db) {
 }
 
 async function main() {
-  if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32 || process.env.JWT_SECRET === 'dev-secret-CHANGE-ME')) {
-    throw new Error('Set JWT_SECRET to a long random secret of at least 32 characters in production.');
-  }
-  if (process.env.NODE_ENV === 'production' && (process.env.OPEN_ACCESS === 'true' || process.env.NO_LOGIN === 'true')) {
-    throw new Error('OPEN_ACCESS and NO_LOGIN must be disabled in production.');
-  }
+  // First log line of the process: if Render's logs never show this, the start
+  // command never reached backend/src/server.js (port-scan triage).
+  console.log(`Starting Marble Arch Parking API (NODE_ENV=${process.env.NODE_ENV || 'unset'}, PORT=${process.env.PORT || '4000 default'}, entry=backend/src/server.js)`);
+  validateProductionEnv();
   const db = await openDatabase(DB_PATH);
   const app = createApp(db);
   const port = Number(process.env.PORT || 4000);
-  app.listen(port, '0.0.0.0', () => console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`));
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`);
+    if (process.env.NODE_ENV === 'production') {
+      // Redacted confirmation only — secret values are never logged.
+      console.log('Production configuration validated: JWT_SECRET set (value hidden); OPEN_ACCESS/NO_LOGIN enforced; SEED_ADMIN_PASSWORD '
+        + (process.env.SEED_ADMIN_PASSWORD && process.env.SEED_ADMIN_PASSWORD.length >= 12
+          ? 'set'
+          : 'not set (only required to seed a brand-new database)'));
+    }
+  });
+
+  // Graceful shutdown: Render sends SIGTERM on deploys/scale-down. Stop
+  // accepting connections, close SQLite cleanly (DELETE journal is already
+  // crash-safe; this just avoids an abrupt kill), then exit. A 10s force
+  // exit guarantees the process never hangs a deploy.
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${sig} received: shutting down gracefully...`);
+    server.close(() => {
+      try { db.close(); } catch { /* already closed */ }
+      console.log('Shutdown complete: HTTP server and database closed.');
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 10000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });
