@@ -17,10 +17,41 @@ const ah = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(n
 
 const round2 = n => Math.round((Number(n) || 0) * 100) / 100;
 const nowIso = () => new Date().toISOString();
+const TZ = process.env.BUSINESS_TIMEZONE || 'Africa/Nairobi';
+
+// Compute fixed offset modifier for SQLite datetime/date (Africa/Nairobi = UTC+3, no DST).
+function tzOffsetHours(tz = TZ) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, timeZoneName: 'shortOffset'
+    }).formatToParts(new Date());
+    const raw = (parts.find(p => p.type === 'timeZoneName') || {}).value || 'GMT+3';
+    const m = /^GMT([+-])(\d+)(?::(\d+))?$/.exec(raw);
+    if (!m) return 3;
+    const sign = m[1] === '-' ? -1 : 1;
+    return sign * (parseInt(m[2], 10) + (parseInt(m[3] || '0', 10) / 60));
+  } catch { return 3; }
+}
+const SQL_TZ_MOD = (() => {
+  const h = tzOffsetHours(TZ);
+  const mins = Math.round(h * 60);
+  return `${mins >= 0 ? '+' : ''}${mins} minutes`;
+})();
+const sqlDate = col => `date(${col}, '${SQL_TZ_MOD}')`;
+const sqlHour = col => `strftime('%H', ${col}, '${SQL_TZ_MOD}')`;
+
 function todayStr(d) {
   const x = d ? new Date(d) : new Date();
-  const p = n => String(n).padStart(2, '0');
-  return `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}`;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(x);
+    const get = t => (parts.find(p => p.type === t) || {}).value;
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  } catch {
+    const p = n => String(n).padStart(2, '0');
+    return `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}`;
+  }
 }
 function addDaysStr(dateStr, days) {
   const [y, m, d] = String(dateStr).split('-').map(Number);
@@ -326,7 +357,7 @@ function nextValidationCode(db) {
 }
 
 module.exports = {
-  ApiError, ah, round2, nowIso, todayStr, addDaysStr, diffDaysStr,
+  ApiError, ah, round2, nowIso, TZ, SQL_TZ_MOD, sqlDate, sqlHour, todayStr, addDaysStr, diffDaysStr,
   normalizeReg, validPhone, validAmount, validDateStr,
   paginate, pageResult, audit, notify, getSettings, getOpenShift, userPublic,
   refreshExpiredSubs, findActiveSub, sessionById, quoteSession, occSummary,

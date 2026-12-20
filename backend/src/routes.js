@@ -180,8 +180,8 @@ function registerOpsRoutes(app, ctx) {
     const { status, from, to, category_id, q } = req.query;
     const conds = [], args = [];
     if (status) { conds.push('s.status = ?'); args.push(status); }
-    if (from) { conds.push("date(s.entry_time, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(s.entry_time, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(s.entry_time, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(s.entry_time, '+180 minutes') <= ?"); args.push(to); }
     if (category_id) { conds.push('s.category_id = ?'); args.push(category_id); }
     if (q) { const like = `%${q}%`; conds.push('(s.ticket_no LIKE ? OR s.registration LIKE ? OR s.phone LIKE ? OR s.customer_name LIKE ?)'); args.push(like, like, like, like); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
@@ -365,8 +365,8 @@ function registerOpsRoutes(app, ctx) {
     const { page, pageSize, limit, offset } = L.paginate(req, 25);
     const { from, to, method, user_id, verification, q, shift_id } = req.query;
     const conds = [], args = [];
-    if (from) { conds.push("date(p.paid_at, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(p.paid_at, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(p.paid_at, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(p.paid_at, '+180 minutes') <= ?"); args.push(to); }
     if (method) { conds.push('p.method = ?'); args.push(method); }
     if (user_id) { conds.push('p.received_by = ?'); args.push(user_id); }
     if (verification) { conds.push('p.verification_status = ?'); args.push(verification); }
@@ -677,8 +677,8 @@ function registerOpsRoutes(app, ctx) {
     const { page, pageSize, limit, offset } = L.paginate(req, 25);
     const conds = [], args = [];
     if (status) { conds.push('d.status = ?'); args.push(status); }
-    if (from) { conds.push("date(d.created_at, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(d.created_at, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(d.created_at, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(d.created_at, '+180 minutes') <= ?"); args.push(to); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const total = db.prepare(`SELECT COUNT(*) c FROM discounts d ${where}`).get(...args).c;
     const rows = db.prepare(`SELECT d.*, s.ticket_no, s.registration, u1.username AS applied_by_name, u2.username AS approved_by_name
@@ -780,8 +780,8 @@ function registerOpsRoutes(app, ctx) {
     const { from, to, comp_category } = req.query;
     const { page, pageSize, limit, offset } = L.paginate(req, 25);
     const conds = [], args = [];
-    if (from) { conds.push("date(ca.created_at, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(ca.created_at, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(ca.created_at, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(ca.created_at, '+180 minutes') <= ?"); args.push(to); }
     if (comp_category) { conds.push('ca.comp_category = ?'); args.push(comp_category); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const total = db.prepare(`SELECT COUNT(*) c FROM complimentary_authorizations ca ${where}`).get(...args).c;
@@ -934,8 +934,8 @@ function registerOpsRoutes(app, ctx) {
     const { from, to, user_id, status } = req.query;
     const { page, pageSize, limit, offset } = L.paginate(req, 25);
     const conds = [], args = [];
-    if (from) { conds.push("date(s.opened_at, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(s.opened_at, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(s.opened_at, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(s.opened_at, '+180 minutes') <= ?"); args.push(to); }
     if (user_id) { conds.push('s.user_id = ?'); args.push(user_id); }
     if (status) { conds.push('s.status = ?'); args.push(status); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
@@ -1012,31 +1012,31 @@ function registerOpsRoutes(app, ctx) {
   // ================= RECONCILIATION =================
   function reconCompute(date) {
     const rev = db.prepare(`SELECT method, COALESCE(SUM(amount),0) t, COUNT(*) n FROM payments
-      WHERE date(paid_at, 'localtime') = ? AND verification_status IN ('verified','manual') GROUP BY method`).all(date);
+      WHERE date(paid_at, '+180 minutes') = ? AND verification_status IN ('verified','manual') GROUP BY method`).all(date);
     const m = { cash: 0, mpesa: 0, card: 0 };
     for (const r of rev) m[r.method] = L.round2(r.t);
     const exited = db.prepare(`SELECT c.kind, COUNT(*) n,
         SUM(CASE WHEN s.monthly_subscription_id IS NOT NULL THEN 1 ELSE 0 END) mon
       FROM parking_sessions s JOIN parking_categories c ON c.id = s.category_id
-      WHERE s.status = 'exited' AND date(s.exit_time, 'localtime') = ? GROUP BY c.kind`).all(date);
+      WHERE s.status = 'exited' AND date(s.exit_time, '+180 minutes') = ? GROUP BY c.kind`).all(date);
     let paid = 0, comp = 0, monthly = 0;
     for (const r of exited) {
       if (r.kind === 'complimentary') comp = r.n;
       else { paid += r.n - r.mon; monthly += r.mon; }
     }
-    const entered = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE date(entry_time, 'localtime') = ? AND status != 'voided'").get(date).c;
+    const entered = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE date(entry_time, '+180 minutes') = ? AND status != 'voided'").get(date).c;
     const discounts = db.prepare(`SELECT COALESCE(SUM(discount_amount),0) t, COUNT(*) n FROM discounts
-      WHERE date(created_at, 'localtime') = ? AND status IN ('applied','approved')`).get(date);
-    const refunds = db.prepare(`SELECT COALESCE(SUM(amount),0) t, COUNT(*) n FROM refunds WHERE status = 'processed' AND date(decided_at, 'localtime') = ?`).get(date);
-    const shifts = db.prepare(`SELECT * FROM shifts WHERE status = 'closed' AND date(closed_at, 'localtime') = ?`).all(date);
+      WHERE date(created_at, '+180 minutes') = ? AND status IN ('applied','approved')`).get(date);
+    const refunds = db.prepare(`SELECT COALESCE(SUM(amount),0) t, COUNT(*) n FROM refunds WHERE status = 'processed' AND date(decided_at, '+180 minutes') = ?`).get(date);
+    const shifts = db.prepare(`SELECT * FROM shifts WHERE status = 'closed' AND date(closed_at, '+180 minutes') = ?`).all(date);
     let variance = 0;
     for (const sh of shifts) {
       variance += (Number(sh.actual_cash) - Number(sh.expected_cash)) + (Number(sh.actual_mpesa) - Number(sh.expected_mpesa)) + (Number(sh.actual_card) - Number(sh.expected_card));
     }
     const mpesaManual = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM payments
-      WHERE date(paid_at, 'localtime') = ? AND method = 'mpesa' AND verification_status = 'manual'`).get(date).t || 0;
+      WHERE date(paid_at, '+180 minutes') = ? AND method = 'mpesa' AND verification_status = 'manual'`).get(date).t || 0;
     const mpesaVerified = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM payments
-      WHERE date(paid_at, 'localtime') = ? AND method = 'mpesa' AND verification_status = 'verified'`).get(date).t || 0;
+      WHERE date(paid_at, '+180 minutes') = ? AND method = 'mpesa' AND verification_status = 'verified'`).get(date).t || 0;
     const total = L.round2(m.cash + m.mpesa + m.card);
     return {
       recon_date: date, total_cash: m.cash, total_mpesa: m.mpesa, total_card: m.card, total_revenue: total,
@@ -1325,14 +1325,14 @@ function registerOpsRoutes(app, ctx) {
     const date = req.query.date ? L.validDateStr(req.query.date) : L.todayStr();
     const GOOD = "p.verification_status IN ('verified','manual')";
     const byMethod = db.prepare(`SELECT p.method, COUNT(*) n, COALESCE(SUM(p.amount),0) t FROM payments p
-      WHERE ${GOOD} AND date(p.paid_at, 'localtime') = ? GROUP BY p.method`).all(date);
+      WHERE ${GOOD} AND date(p.paid_at, '+180 minutes') = ? GROUP BY p.method`).all(date);
     const rows = db.prepare(`SELECT p.amount, p.method,
         COALESCE(NULLIF(s.customer_name,''), NULLIF(s.registration,''), NULLIF(ms.customer_name,''), NULLIF(i.company,''), NULLIF(i.customer_name,''), 'Walk-in') AS payer
       FROM payments p
       LEFT JOIN parking_sessions s ON s.id = p.session_id
       LEFT JOIN monthly_subscriptions ms ON ms.id = p.subscription_id
       LEFT JOIN invoices i ON i.id = p.invoice_id
-      WHERE ${GOOD} AND date(p.paid_at, 'localtime') = ?`).all(date);
+      WHERE ${GOOD} AND date(p.paid_at, '+180 minutes') = ?`).all(date);
     const byClientMap = {};
     for (const r of rows) {
       byClientMap[r.payer] = byClientMap[r.payer] || { payer: r.payer, total: 0, count: 0 };
@@ -1435,7 +1435,7 @@ function registerOpsRoutes(app, ctx) {
     const { date, verdict, q } = req.query;
     const { page, pageSize, limit, offset } = L.paginate(req, 50);
     const conds = [], args = [];
-    if (date) { L.validDateStr(date); conds.push("date(created_at, 'localtime') = ?"); args.push(date); }
+    if (date) { L.validDateStr(date); conds.push("date(created_at, '+180 minutes') = ?"); args.push(date); }
     if (verdict) { conds.push('verdict = ?'); args.push(verdict); }
     if (q) { conds.push('registration LIKE ?'); args.push(`%${q}%`); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
@@ -1465,7 +1465,7 @@ function registerOpsRoutes(app, ctx) {
     const { date, q } = req.query;
     const { page, pageSize, limit, offset } = L.paginate(req, 50);
     const conds = [], args = [];
-    if (date) { L.validDateStr(date); conds.push("date(g.created_at, 'localtime') = ?"); args.push(date); }
+    if (date) { L.validDateStr(date); conds.push("date(g.created_at, '+180 minutes') = ?"); args.push(date); }
     if (q) { conds.push('(s.ticket_no LIKE ? OR g.reason LIKE ?)'); args.push(`%${q}%`, `%${q}%`); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const total = db.prepare(`SELECT COUNT(*) c FROM gate_logs g LEFT JOIN parking_sessions s ON s.id = g.session_id ${where}`).get(...args).c;
@@ -1546,17 +1546,17 @@ function registerOpsRoutes(app, ctx) {
     const GOOD = "p.verification_status IN ('verified','manual')";
 
     if (name === 'daily' || name === 'weekly' || name === 'monthly') {
-      const days = db.prepare(`SELECT date(paid_at, 'localtime') d, method, COALESCE(SUM(amount),0) t, COUNT(*) n FROM payments p
-        WHERE ${GOOD} AND date(paid_at, 'localtime') BETWEEN ? AND ? GROUP BY d, method ORDER BY d`).all(f, t);
-      const traffic = db.prepare(`SELECT date(entry_time, 'localtime') d, COUNT(*) entries,
+      const days = db.prepare(`SELECT date(paid_at, '+180 minutes') d, method, COALESCE(SUM(amount),0) t, COUNT(*) n FROM payments p
+        WHERE ${GOOD} AND date(paid_at, '+180 minutes') BETWEEN ? AND ? GROUP BY d, method ORDER BY d`).all(f, t);
+      const traffic = db.prepare(`SELECT date(entry_time, '+180 minutes') d, COUNT(*) entries,
         SUM(CASE WHEN status='exited' THEN 1 ELSE 0 END) exits FROM parking_sessions
-        WHERE date(entry_time, 'localtime') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(f, t);
-      const comp = db.prepare(`SELECT date(ca.created_at, 'localtime') d, COUNT(*) n FROM complimentary_authorizations ca
-        WHERE date(ca.created_at, 'localtime') BETWEEN ? AND ? GROUP BY d`).all(f, t);
+        WHERE date(entry_time, '+180 minutes') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(f, t);
+      const comp = db.prepare(`SELECT date(ca.created_at, '+180 minutes') d, COUNT(*) n FROM complimentary_authorizations ca
+        WHERE date(ca.created_at, '+180 minutes') BETWEEN ? AND ? GROUP BY d`).all(f, t);
       return res.json({ ...ok, revenue_by_day_method: days, traffic, complimentary: comp });
     }
     if (['revenue', 'cash', 'mpesa', 'card'].includes(name)) {
-      const conds = [`date(p.paid_at, 'localtime') BETWEEN ? AND ?`], args = [f, t];
+      const conds = [`date(p.paid_at, '+180 minutes') BETWEEN ? AND ?`], args = [f, t];
       if (name !== 'revenue') { conds.push('p.method = ?'); args.push(name); }
       if (user_id) { conds.push('p.received_by = ?'); args.push(user_id); }
       if (method) { conds.push('p.method = ?'); args.push(method); }
@@ -1567,24 +1567,24 @@ function registerOpsRoutes(app, ctx) {
         ${where} ORDER BY p.paid_at DESC LIMIT 2000`).all(...args);
       const totals = db.prepare(`SELECT p.method, p.verification_status, COUNT(*) n, COALESCE(SUM(p.amount),0) t FROM payments p
         LEFT JOIN parking_sessions s ON s.id = p.session_id ${where} GROUP BY p.method, p.verification_status`).all(...args);
-      const refunds = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM refunds WHERE status='processed' AND date(decided_at, 'localtime') BETWEEN ? AND ?`).get(f, t).t || 0;
+      const refunds = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM refunds WHERE status='processed' AND date(decided_at, '+180 minutes') BETWEEN ? AND ?`).get(f, t).t || 0;
       let txns = [];
       if (name === 'mpesa') txns = db.prepare(`SELECT t.*, s.ticket_no FROM payment_transactions t
-        LEFT JOIN parking_sessions s ON s.id = t.session_id WHERE date(t.created_at, 'localtime') BETWEEN ? AND ? ORDER BY t.id DESC LIMIT 500`).all(f, t);
+        LEFT JOIN parking_sessions s ON s.id = t.session_id WHERE date(t.created_at, '+180 minutes') BETWEEN ? AND ? ORDER BY t.id DESC LIMIT 500`).all(f, t);
       return res.json({ ...ok, rows, totals, refunds_total: L.round2(refunds), transactions: txns });
     }
     if (name === 'shifts') {
       const shArgs = [f, t];
       const shUserClause = user_id ? (shArgs.push(Number(user_id)), 'AND s.user_id = ?') : '';
       const rows = db.prepare(`SELECT s.*, u.username FROM shifts s JOIN users u ON u.id = s.user_id
-        WHERE date(s.opened_at, 'localtime') BETWEEN ? AND ? ${shUserClause} ORDER BY s.id DESC`).all(...shArgs);
+        WHERE date(s.opened_at, '+180 minutes') BETWEEN ? AND ? ${shUserClause} ORDER BY s.id DESC`).all(...shArgs);
       return res.json({ ...ok, rows });
     }
     if (name === 'variance') {
       const rows = db.prepare(`SELECT s.*, u.username,
         ((COALESCE(s.actual_cash,0)-s.expected_cash)+(COALESCE(s.actual_mpesa,0)-s.expected_mpesa)+(COALESCE(s.actual_card,0)-s.expected_card)) AS variance
         FROM shifts s JOIN users u ON u.id = s.user_id
-        WHERE s.status='closed' AND date(s.closed_at, 'localtime') BETWEEN ? AND ?
+        WHERE s.status='closed' AND date(s.closed_at, '+180 minutes') BETWEEN ? AND ?
         AND (((COALESCE(s.actual_cash,0)-s.expected_cash)+(COALESCE(s.actual_mpesa,0)-s.expected_mpesa)+(COALESCE(s.actual_card,0)-s.expected_card)) != 0)
         ORDER BY s.closed_at DESC`).all(f, t);
       return res.json({ ...ok, rows });
@@ -1593,9 +1593,9 @@ function registerOpsRoutes(app, ctx) {
       const rows = db.prepare(`SELECT ca.*, s.ticket_no, s.registration, s.entry_time, s.exit_time, u.username AS recorded_by_name
         FROM complimentary_authorizations ca JOIN parking_sessions s ON s.id = ca.session_id
         LEFT JOIN users u ON u.id = ca.recorded_by
-        WHERE date(ca.created_at, 'localtime') BETWEEN ? AND ? ORDER BY ca.id DESC LIMIT 2000`).all(f, t);
+        WHERE date(ca.created_at, '+180 minutes') BETWEEN ? AND ? ORDER BY ca.id DESC LIMIT 2000`).all(f, t);
       const byCat = db.prepare(`SELECT comp_category, COUNT(*) n FROM complimentary_authorizations
-        WHERE date(created_at, 'localtime') BETWEEN ? AND ? GROUP BY comp_category`).all(f, t);
+        WHERE date(created_at, '+180 minutes') BETWEEN ? AND ? GROUP BY comp_category`).all(f, t);
       return res.json({ ...ok, rows, by_category: byCat });
     }
     if (name === 'monthly-customers') {
@@ -1604,7 +1604,7 @@ function registerOpsRoutes(app, ctx) {
         JOIN monthly_packages p ON p.id = ms.package_id
         WHERE (ms.start_date BETWEEN ? AND ? OR ms.expiry_date BETWEEN ? AND ? OR (ms.start_date <= ? AND ms.expiry_date >= ?))
         ORDER BY ms.expiry_date`).all(f, t, f, t, f, t);
-      const revenue = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM subscription_payments WHERE date(paid_at, 'localtime') BETWEEN ? AND ?`).get(f, t).t || 0;
+      const revenue = db.prepare(`SELECT COALESCE(SUM(amount),0) t FROM subscription_payments WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ?`).get(f, t).t || 0;
       return res.json({ ...ok, rows: rows.map(r => ({ ...r, days_remaining: L.diffDaysStr(L.todayStr(), r.expiry_date) })), revenue: L.round2(revenue) });
     }
     if (name === 'vehicle-history') {
@@ -1616,20 +1616,20 @@ function registerOpsRoutes(app, ctx) {
       return res.json({ ...ok, registration: reg, rows, total_paid: L.round2(paid), visits: rows.length });
     }
     if (name === 'occupancy') {
-      const hours = db.prepare(`SELECT strftime('%H', entry_time, 'localtime') h, COUNT(*) entries FROM parking_sessions
-        WHERE date(entry_time, 'localtime') BETWEEN ? AND ? AND status != 'voided' GROUP BY h ORDER BY h`).all(f, t);
-      const exits = db.prepare(`SELECT strftime('%H', exit_time, 'localtime') h, COUNT(*) n FROM parking_sessions
-        WHERE status='exited' AND date(exit_time, 'localtime') BETWEEN ? AND ? GROUP BY h ORDER BY h`).all(f, t);
+      const hours = db.prepare(`SELECT strftime('%H', entry_time, '+180 minutes') h, COUNT(*) entries FROM parking_sessions
+        WHERE date(entry_time, '+180 minutes') BETWEEN ? AND ? AND status != 'voided' GROUP BY h ORDER BY h`).all(f, t);
+      const exits = db.prepare(`SELECT strftime('%H', exit_time, '+180 minutes') h, COUNT(*) n FROM parking_sessions
+        WHERE status='exited' AND date(exit_time, '+180 minutes') BETWEEN ? AND ? GROUP BY h ORDER BY h`).all(f, t);
       return res.json({ ...ok, snapshot: L.occSummary(db), entries_by_hour: hours, exits_by_hour: exits });
     }
     if (name === 'user-activity') {
       const uaArgs = [f, t];
       const uaUserClause = user_id ? (uaArgs.push(Number(user_id)), 'AND user_id = ?') : '';
       const rows = db.prepare(`SELECT username, role, action, COUNT(*) n, MAX(created_at) last_at FROM audit_logs
-        WHERE date(created_at, 'localtime') BETWEEN ? AND ? ${uaUserClause}
+        WHERE date(created_at, '+180 minutes') BETWEEN ? AND ? ${uaUserClause}
         GROUP BY username, role, action ORDER BY n DESC LIMIT 500`).all(...uaArgs);
       const logins = db.prepare(`SELECT * FROM audit_logs WHERE action IN ('login','login_failed','logout')
-        AND date(created_at, 'localtime') BETWEEN ? AND ? ORDER BY id DESC LIMIT 500`).all(f, t);
+        AND date(created_at, '+180 minutes') BETWEEN ? AND ? ORDER BY id DESC LIMIT 500`).all(f, t);
       return res.json({ ...ok, rows, logins });
     }
     if (name === 'outstanding') {
@@ -1655,10 +1655,10 @@ function registerOpsRoutes(app, ctx) {
     }
     if (name === 'attendant-performance') {
       const rows = db.prepare(`SELECT u.id, u.username, u.full_name, r.name AS role_name,
-          (SELECT COUNT(*) FROM parking_sessions s WHERE s.entry_user_id = u.id AND date(s.entry_time, 'localtime') BETWEEN ? AND ? AND s.status != 'voided') AS entries,
-          (SELECT COUNT(*) FROM parking_sessions s WHERE s.exit_user_id = u.id AND date(s.exit_time, 'localtime') BETWEEN ? AND ? AND s.status = 'exited') AS exits,
-          (SELECT COALESCE(SUM(p.amount),0) FROM payments p WHERE p.received_by = u.id AND date(p.paid_at, 'localtime') BETWEEN ? AND ? AND p.verification_status IN ('verified','manual')) AS collected,
-          (SELECT COUNT(*) FROM shifts sh WHERE sh.user_id = u.id AND date(sh.opened_at, 'localtime') BETWEEN ? AND ?) AS shifts
+          (SELECT COUNT(*) FROM parking_sessions s WHERE s.entry_user_id = u.id AND date(s.entry_time, '+180 minutes') BETWEEN ? AND ? AND s.status != 'voided') AS entries,
+          (SELECT COUNT(*) FROM parking_sessions s WHERE s.exit_user_id = u.id AND date(s.exit_time, '+180 minutes') BETWEEN ? AND ? AND s.status = 'exited') AS exits,
+          (SELECT COALESCE(SUM(p.amount),0) FROM payments p WHERE p.received_by = u.id AND date(p.paid_at, '+180 minutes') BETWEEN ? AND ? AND p.verification_status IN ('verified','manual')) AS collected,
+          (SELECT COUNT(*) FROM shifts sh WHERE sh.user_id = u.id AND date(sh.opened_at, '+180 minutes') BETWEEN ? AND ?) AS shifts
         FROM users u JOIN roles r ON r.id = u.role_id
         WHERE u.deleted_at IS NULL AND r.name IN ('Parking Attendant','Cashier','Supervisor')
         ORDER BY collected DESC, entries DESC`).all(f, t, f, t, f, t, f, t);
@@ -1668,19 +1668,19 @@ function registerOpsRoutes(app, ctx) {
       const rows = db.prepare(`SELECT d.*, s.ticket_no, s.registration, u1.username AS applied_by_name, u2.username AS approved_by_name
         FROM discounts d JOIN parking_sessions s ON s.id = d.session_id
         LEFT JOIN users u1 ON u1.id = d.applied_by LEFT JOIN users u2 ON u2.id = d.approved_by
-        WHERE date(d.created_at, 'localtime') BETWEEN ? AND ? ORDER BY d.id DESC LIMIT 1000`).all(f, t);
+        WHERE date(d.created_at, '+180 minutes') BETWEEN ? AND ? ORDER BY d.id DESC LIMIT 1000`).all(f, t);
       return res.json({ ...ok, rows });
     }
     if (name === 'refunds') {
       const rows = db.prepare(`SELECT r.*, p.method, s.ticket_no, s.registration, u1.username AS requested_by_name
         FROM refunds r JOIN payments p ON p.id = r.payment_id LEFT JOIN parking_sessions s ON s.id = r.session_id
         LEFT JOIN users u1 ON u1.id = r.requested_by
-        WHERE date(r.created_at, 'localtime') BETWEEN ? AND ? ORDER BY r.id DESC`).all(f, t);
+        WHERE date(r.created_at, '+180 minutes') BETWEEN ? AND ? ORDER BY r.id DESC`).all(f, t);
       return res.json({ ...ok, rows });
     }
     if (name === 'audit') {
       const { page, pageSize, limit, offset } = L.paginate(req, 50);
-      const conds = ["date(created_at, 'localtime') BETWEEN ? AND ?"], args = [f, t];
+      const conds = ["date(created_at, '+180 minutes') BETWEEN ? AND ?"], args = [f, t];
       if (q) { const like = `%${q}%`; conds.push('(username LIKE ? OR action LIKE ? OR module LIKE ? OR record_id LIKE ?)'); args.push(like, like, like, like); }
       const where = 'WHERE ' + conds.join(' AND ');
       const total = db.prepare(`SELECT COUNT(*) c FROM audit_logs ${where}`).get(...args).c;
@@ -1693,7 +1693,8 @@ function registerOpsRoutes(app, ctx) {
   // ================= DASHBOARD =================
   app.get('/api/dashboard', requireAuth, requirePerm('dashboard.view'), (req, res) => {
     L.refreshExpiredSubs(db);
-    const t = L.todayStr();
+    const reqDate = req.query.date ? String(req.query.date).trim() : '';
+    const t = reqDate && /^\d{4}-\d{2}-\d{2}$/.test(reqDate) ? reqDate : L.todayStr();
     const yesterday = L.addDaysStr(t, -1);
     const weekStart = L.addDaysStr(t, -6);
     const monthStart = t.slice(0, 8) + '01';
@@ -1709,21 +1710,21 @@ function registerOpsRoutes(app, ctx) {
       return out;
     };
 
-    const m = canSeeFinance ? revByMethodOnDate("date(paid_at, 'localtime') = ?", [t]) : { cash: 0, mpesa: 0, card: 0, total: 0 };
+    const m = canSeeFinance ? revByMethodOnDate("date(paid_at, '+180 minutes') = ?", [t]) : { cash: 0, mpesa: 0, card: 0, total: 0 };
     const revYesterday = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') = ? AND verification_status IN ('verified','manual')`).get(yesterday).total || 0) : 0;
+      WHERE date(paid_at, '+180 minutes') = ? AND verification_status IN ('verified','manual')`).get(yesterday).total || 0) : 0;
     const revWeek = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(weekStart, t).total || 0) : 0;
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(weekStart, t).total || 0) : 0;
     const revMonth = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(monthStart, t).total || 0) : 0;
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(monthStart, t).total || 0) : 0;
     const refundsToday = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM refunds
-      WHERE status = 'processed' AND date(decided_at, 'localtime') = ?`).get(t).total || 0) : 0;
+      WHERE status = 'processed' AND date(decided_at, '+180 minutes') = ?`).get(t).total || 0) : 0;
     const refundsMonth = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM refunds
-      WHERE status = 'processed' AND date(decided_at, 'localtime') BETWEEN ? AND ?`).get(monthStart, t).total || 0) : 0;
+      WHERE status = 'processed' AND date(decided_at, '+180 minutes') BETWEEN ? AND ?`).get(monthStart, t).total || 0) : 0;
 
-    const entered = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE date(entry_time, 'localtime') = ? AND status != 'voided'").get(t).c;
-    const exited = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE status = 'exited' AND date(exit_time, 'localtime') = ?").get(t).c;
-    const compToday = db.prepare("SELECT COUNT(*) c FROM complimentary_authorizations WHERE date(created_at, 'localtime') = ?").get(t).c;
+    const entered = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE date(entry_time, '+180 minutes') = ? AND status != 'voided'").get(t).c;
+    const exited = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE status = 'exited' AND date(exit_time, '+180 minutes') = ?").get(t).c;
+    const compToday = db.prepare("SELECT COUNT(*) c FROM complimentary_authorizations WHERE date(created_at, '+180 minutes') = ?").get(t).c;
 
     const activeRows = db.prepare('SELECT id, entry_time FROM parking_sessions WHERE status = ?').all('active');
     let outstanding = 0, outstandingCount = 0, longStayCount = 0;
@@ -1737,6 +1738,8 @@ function registerOpsRoutes(app, ctx) {
 
     const monthlyActive = db.prepare("SELECT COUNT(*) c FROM monthly_subscriptions WHERE status = 'active'").get().c;
     const monthlyExpired = db.prepare("SELECT COUNT(*) c FROM monthly_subscriptions WHERE status = 'expired'").get().c;
+    const monthlyNewMonth = db.prepare("SELECT COUNT(*) c FROM monthly_subscriptions WHERE date(created_at, '+180 minutes') BETWEEN ? AND ?").get(monthStart, t).c;
+    const monthlyRevMonth = canSeeFinance ? (db.prepare("SELECT COALESCE(SUM(amount),0) total FROM subscription_payments WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ?").get(monthStart, t).total || 0) : 0;
     const expiring = db.prepare(`SELECT s.*, p.name AS package_name FROM monthly_subscriptions s
       JOIN monthly_packages p ON p.id = s.package_id
       WHERE s.status = 'active' AND s.expiry_date BETWEEN ? AND ? ORDER BY s.expiry_date LIMIT 10`).all(t, L.addDaysStr(t, 7));
@@ -1747,16 +1750,16 @@ function registerOpsRoutes(app, ctx) {
       WHERE sh.status = 'open' ORDER BY sh.opened_at ASC`).all();
     const unclosedLongShifts = openShifts.filter(sh => (nowMs - new Date(sh.opened_at).getTime()) >= 12 * 3600 * 1000);
 
-    const shifts = db.prepare(`SELECT * FROM shifts WHERE status = 'closed' AND date(closed_at, 'localtime') = ?`).all(t);
+    const shifts = db.prepare(`SELECT * FROM shifts WHERE status = 'closed' AND date(closed_at, '+180 minutes') = ?`).all(t);
     let variance = 0;
     for (const sh of shifts) variance += (Number(sh.actual_cash) - Number(sh.expected_cash)) + (Number(sh.actual_mpesa) - Number(sh.expected_mpesa)) + (Number(sh.actual_card) - Number(sh.expected_card));
 
     // Revenue series (daily 14d, weekly 8w, monthly 6m)
-    const series = canSeeFinance ? db.prepare(`SELECT date(paid_at, 'localtime') d, COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d ORDER BY d`)
+    const series = canSeeFinance ? db.prepare(`SELECT date(paid_at, '+180 minutes') d, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d ORDER BY d`)
       .all(weekStart, t) : [];
-    const daily14Rows = canSeeFinance ? db.prepare(`SELECT date(paid_at, 'localtime') d, method, COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d, method ORDER BY d`)
+    const daily14Rows = canSeeFinance ? db.prepare(`SELECT date(paid_at, '+180 minutes') d, method, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d, method ORDER BY d`)
       .all(L.addDaysStr(t, -13), t) : [];
     const dailyMap = {};
     for (let i = 13; i >= 0; i--) {
@@ -1769,23 +1772,63 @@ function registerOpsRoutes(app, ctx) {
         dailyMap[r.d].total = L.round2(dailyMap[r.d].cash + dailyMap[r.d].mpesa + dailyMap[r.d].card);
       }
     }
-    const weeklyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-W%W', paid_at, 'localtime') w, COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY w ORDER BY w`)
+    // 30-day daily revenue series for executive analytics
+    const daily30Rows = canSeeFinance ? db.prepare(`SELECT date(paid_at, '+180 minutes') d, method, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d, method ORDER BY d`)
+      .all(L.addDaysStr(t, -29), t) : [];
+    const daily30Map = {};
+    for (let i = 29; i >= 0; i--) {
+      const ds = L.addDaysStr(t, -i);
+      daily30Map[ds] = { d: ds, cash: 0, mpesa: 0, card: 0, total: 0 };
+    }
+    for (const r of daily30Rows) {
+      if (daily30Map[r.d]) {
+        daily30Map[r.d][r.method] = L.round2(r.total);
+        daily30Map[r.d].total = L.round2(daily30Map[r.d].cash + daily30Map[r.d].mpesa + daily30Map[r.d].card);
+      }
+    }
+
+    const weeklyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-W%W', paid_at, '+180 minutes') w, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY w ORDER BY w`)
       .all(L.addDaysStr(t, -55), t) : [];
-    const monthlyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-%m', paid_at, 'localtime') ym, COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') >= ? AND verification_status IN ('verified','manual') GROUP BY ym ORDER BY ym`)
+    const monthlyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-%m', paid_at, '+180 minutes') ym, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') >= ? AND verification_status IN ('verified','manual') GROUP BY ym ORDER BY ym`)
       .all(L.addDaysStr(t, -180)) : [];
 
-    const trafficSeries = db.prepare(`SELECT date(entry_time, 'localtime') d, COUNT(*) entries FROM parking_sessions
-      WHERE date(entry_time, 'localtime') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(weekStart, t);
+    // Entry & exit trend series (7d)
+    const entry7Rows = db.prepare(`SELECT date(entry_time, '+180 minutes') d, COUNT(*) entries FROM parking_sessions
+      WHERE date(entry_time, '+180 minutes') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(weekStart, t);
+    const exit7Rows = db.prepare(`SELECT date(exit_time, '+180 minutes') d, COUNT(*) exits FROM parking_sessions
+      WHERE status = 'exited' AND date(exit_time, '+180 minutes') BETWEEN ? AND ? GROUP BY d ORDER BY d`).all(weekStart, t);
+    const trafficMap = {};
+    for (let i = 6; i >= 0; i--) {
+      const ds = L.addDaysStr(t, -i);
+      trafficMap[ds] = { d: ds, entries: 0, exits: 0 };
+    }
+    for (const r of entry7Rows) if (trafficMap[r.d]) trafficMap[r.d].entries = r.entries;
+    for (const r of exit7Rows) if (trafficMap[r.d]) trafficMap[r.d].exits = r.exits;
+    const trafficSeries = Object.values(trafficMap);
+
+    const paidEntriesToday = db.prepare(`SELECT COUNT(*) c FROM parking_sessions s
+      JOIN parking_categories c ON c.id = s.category_id
+      WHERE date(s.entry_time, '+180 minutes') = ? AND s.status != 'voided' AND c.kind = 'paid'`).get(t).c;
+
+    const pendingDiscounts = db.prepare("SELECT COUNT(*) c FROM discounts WHERE status = 'pending'").get().c;
+    const pendingRefunds = db.prepare("SELECT COUNT(*) c FROM refunds WHERE status = 'pending'").get().c;
+    const pendingRecons = (() => {
+      try { return db.prepare("SELECT COUNT(*) c FROM reconciliations WHERE status != 'finalized'").get().c; }
+      catch { return 0; }
+    })();
+    const unverifiedMpesa = canSeeFinance ? db.prepare(`SELECT COUNT(*) c FROM payments
+      WHERE method = 'mpesa' AND verification_status = 'manual' AND date(paid_at, '+180 minutes') = ?`).get(t).c : 0;
     const avgDur = db.prepare(`SELECT COALESCE(AVG((julianday(exit_time) - julianday(entry_time)) * 24 * 60), 0) m
-      FROM parking_sessions WHERE status = 'exited' AND date(exit_time, 'localtime') = ?`).get(t).m;
+      FROM parking_sessions WHERE status = 'exited' AND date(exit_time, '+180 minutes') = ?`).get(t).m;
     const recent = hasPerm(req, 'audit.view') ? db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8').all() : [];
     const shift = L.getOpenShift(db, req.user.id);
 
     // Structured operational alerts (actionable links to real routes).
     const failedMpesa = db.prepare(`SELECT COUNT(*) c FROM payment_transactions
-      WHERE status = 'failed' AND date(created_at, 'localtime') >= ?`).get(L.addDaysStr(t, -7)).c;
+      WHERE status = 'failed' AND date(created_at, '+180 minutes') >= ?`).get(L.addDaysStr(t, -7)).c;
     const pendingMpesa = db.prepare(`SELECT COUNT(*) c FROM payment_transactions WHERE status = 'pending'`).get().c;
     const lastBackup = (() => {
       try { return db.prepare('SELECT id, filename, status, created_at FROM backup_logs ORDER BY id DESC LIMIT 1').get() || null; }
@@ -1824,6 +1867,15 @@ function registerOpsRoutes(app, ctx) {
     if (expiring.length > 0 && hasPerm(req, 'monthly.view')) {
       alerts.push({ id: 'monthly-expiring', severity: 'warning', category: 'customers', title: 'Subscriptions expiring soon', message: `${expiring.length} monthly subscription(s) expire within 7 days.`, link: '/monthly' });
     }
+    if (pendingDiscounts + pendingRefunds > 0 && (hasPerm(req, 'discounts.approve') || hasPerm(req, 'payments.refund.approve'))) {
+      alerts.push({ id: 'pending-approvals', severity: 'warning', category: 'approvals', title: 'Pending supervisor approvals', message: `${pendingDiscounts} discount(s) and ${pendingRefunds} refund(s) awaiting review.`, link: pendingDiscounts > 0 ? '/promotions?tab=discounts' : '/payments?tab=refunds' });
+    }
+    if (pendingRecons > 0 && hasPerm(req, 'recon.view')) {
+      alerts.push({ id: 'pending-recon', severity: 'warning', category: 'reconciliation', title: 'Pending reconciliation', message: `${pendingRecons} daily reconciliation(s) not yet finalized.`, link: '/reconciliation' });
+    }
+    if (canSeeFinance && unverifiedMpesa > 0) {
+      alerts.push({ id: 'mpesa-unverified', severity: 'warning', category: 'payments', title: 'Unverified manual M-Pesa entries', message: `${unverifiedMpesa} M-Pesa payment(s) today were recorded manually and await verification.`, link: '/payments?tab=mpesa' });
+    }
     if (hasPerm(req, 'settings.manage')) {
       if (lastBackup && lastBackup.status === 'failed') {
         alerts.push({ id: 'backup-failed', severity: 'critical', category: 'system', title: 'Database backup failed', message: `Latest backup (${lastBackup.filename}) failed integrity verification.`, link: '/backups' });
@@ -1833,6 +1885,8 @@ function registerOpsRoutes(app, ctx) {
     }
 
     res.json({
+      timezone: L.TZ,
+      business_date: t,
       occupancy: occ,
       financial_restricted: !canSeeFinance,
       revenue_today: canSeeFinance ? m : null,
@@ -1854,15 +1908,24 @@ function registerOpsRoutes(app, ctx) {
       entered_today: entered,
       exited_today: exited,
       complimentary_today: compToday,
+      paid_vs_comp: { paid: paidEntriesToday, complimentary: compToday },
       long_stay_count: longStayCount,
       active_attendants: openShifts.length,
       open_shifts: openShifts,
+      approvals: { pending_discounts: pendingDiscounts, pending_refunds: pendingRefunds, pending_recons: pendingRecons, unverified_mpesa: unverifiedMpesa },
       avg_duration_minutes: Math.round(Number(avgDur) || 0),
       outstanding: canSeeFinance ? { amount: L.round2(outstanding), count: outstandingCount } : { amount: 0, count: 0, restricted: true },
-      monthly: { active: monthlyActive, expired: monthlyExpired, expiring: expiring.map(s => ({ ...s, days_remaining: L.diffDaysStr(t, s.expiry_date) })) },
+      monthly: {
+        active: monthlyActive,
+        expired: monthlyExpired,
+        new_this_month: monthlyNewMonth,
+        revenue_month: canSeeFinance ? L.round2(monthlyRevMonth) : null,
+        expiring: expiring.map(s => ({ ...s, days_remaining: L.diffDaysStr(t, s.expiry_date) }))
+      },
       variance_today: canSeeFinance ? L.round2(variance) : null,
       revenue_series: series,
       revenue_series_daily: Object.values(dailyMap),
+      revenue_series_daily30: Object.values(daily30Map),
       revenue_series_weekly: weeklyRows.map(r => ({ label: r.w, total: L.round2(r.total) })),
       revenue_series_monthly: monthlyRows.map(r => ({ label: r.ym, total: L.round2(r.total) })),
       traffic_series: trafficSeries,
@@ -1885,7 +1948,7 @@ function registerOpsRoutes(app, ctx) {
     }
     if (date) {
       L.validDateStr(date);
-      conds.push("date(s.entry_time, 'localtime') = ?");
+      conds.push("date(s.entry_time, '+180 minutes') = ?");
       args.push(String(date));
     }
     if (q) {
@@ -1992,8 +2055,8 @@ function registerOpsRoutes(app, ctx) {
     if (action) { conds.push('action = ?'); args.push(action); }
     if (module) { conds.push('module = ?'); args.push(module); }
     if (user) { conds.push('(username LIKE ? OR user_id = ?)'); args.push(`%${user}%`, Number(user) || -1); }
-    if (from) { conds.push("date(created_at, 'localtime') >= ?"); args.push(from); }
-    if (to) { conds.push("date(created_at, 'localtime') <= ?"); args.push(to); }
+    if (from) { conds.push("date(created_at, '+180 minutes') >= ?"); args.push(from); }
+    if (to) { conds.push("date(created_at, '+180 minutes') <= ?"); args.push(to); }
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const total = db.prepare(`SELECT COUNT(*) c FROM audit_logs ${where}`).get(...args).c;
     const rows = db.prepare(`SELECT * FROM audit_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);

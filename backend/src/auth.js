@@ -113,7 +113,18 @@ const ROLE_PERMS = {
     'settings.view', 'audit.view', 'notifications.view',
     'billing.view',
     'billing.manage', 'settlement.view', 'access.view',
-    'validations.view', 'validations.manage']
+    'validations.view', 'validations.manage'],
+  'Accountant': ['dashboard.view', 'sessions.view', 'spaces.view', 'payments.view',
+    'mpesa.view', 'complimentary.view', 'monthly.view', 'customers.view', 'shifts.view',
+    'recon.view', 'recon.edit', 'reports.view', 'reports.financial', 'reports.export',
+    'settings.view', 'audit.view', 'notifications.view',
+    'billing.view', 'billing.manage', 'settlement.view', 'access.view',
+    'validations.view'],
+  'Auditor': ['dashboard.view', 'sessions.view', 'spaces.view', 'payments.view',
+    'mpesa.view', 'complimentary.view', 'monthly.view', 'customers.view', 'shifts.view',
+    'recon.view', 'reports.view', 'reports.financial', 'reports.export',
+    'settings.view', 'audit.view', 'notifications.view',
+    'billing.view', 'settlement.view', 'access.view', 'validations.view']
 };
 
 function roleHasPermission(roleName, code) {

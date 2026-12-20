@@ -93,6 +93,41 @@ test('revenue excludes complimentary, tracks cash/mpesa/card & alerts, RBAC hide
   assert.equal(d.json.active_attendants, 1);
   assert.ok(d.json.alerts.some(a => a.id === 'long-stay'));
   assert.ok(d.json.alerts.some(a => a.id === 'unpaid'));
+  const lib = require('./lib');
+  assert.equal(d.json.timezone, 'Africa/Nairobi');
+  assert.equal(d.json.business_date, lib.todayStr());
+  assert.equal(d.json.revenue_series_daily30.length, 30);
+  assert.ok(d.json.paid_vs_comp && typeof d.json.paid_vs_comp.paid === 'number');
+  assert.ok(d.json.traffic_series.length === 7 && 'entries' in d.json.traffic_series[0] && 'exits' in d.json.traffic_series[0]);
+  assert.ok(d.json.approvals && typeof d.json.approvals.pending_discounts === 'number');
+  assert.ok(typeof d.json.monthly.new_this_month === 'number');
+
+  // Africa/Nairobi midnight boundary (22:30 UTC == 01:30 EAT next day)
+  assert.equal(lib.todayStr('2026-12-20T22:30:00Z'), '2026-12-21');
+  assert.equal(lib.todayStr('2026-12-20T20:59:59Z'), '2026-12-20');
+
+  // Date-filtered dashboard works
+  const dPrev = await api('GET', '/api/dashboard?date=2025-01-01', null, adminTok);
+  assert.equal(dPrev.status, 200);
+  assert.equal(dPrev.json.business_date, '2025-01-01');
+  assert.equal(dPrev.json.entered_today, 0);
+
+  // Accountant & strictly read-only Auditor roles exist
+  const rolesRes = await api('GET', '/api/roles', null, adminTok);
+  const auditorRole = rolesRes.json.data.find(r => r.name === 'Auditor');
+  const accountantRole = rolesRes.json.data.find(r => r.name === 'Accountant');
+  assert.ok(auditorRole && accountantRole, 'Accountant and Auditor roles must exist');
+  const audUser = await api('POST', '/api/users', {
+    full_name: 'External Auditor', username: 'auditor_test', password: 'StrongPassword123!', role_id: auditorRole.id
+  }, adminTok);
+  assert.equal(audUser.status, 201);
+  const audLogin = await api('POST', '/api/auth/login', { username: 'auditor_test', password: 'StrongPassword123!' });
+  assert.equal(audLogin.status, 200);
+  const audTok = audLogin.json.token;
+  assert.equal((await api('GET', '/api/reports/revenue', null, audTok)).status, 200);
+  assert.equal((await api('GET', '/api/audit', null, audTok)).status, 200);
+  assert.equal((await api('POST', '/api/sessions/entry', { registration: 'KZZ999Z', category_id: dailyCatId }, audTok)).status, 403);
+  assert.equal((await api('PUT', '/api/settings', { daily_rate: 999 }, audTok)).status, 403);
 
   // Shift current shows entries, exits, and expected drawer cash (1000 + 400 = 1400)
   const curShift = await api('GET', '/api/shifts/current', null, adminTok);
