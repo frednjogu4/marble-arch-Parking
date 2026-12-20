@@ -1788,6 +1788,43 @@ function registerOpsRoutes(app, ctx) {
       }
     }
 
+    // 90-day daily revenue series for executive analytics
+    const daily90Rows = canSeeFinance ? db.prepare(`SELECT date(paid_at, '+180 minutes') d, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d ORDER BY d`)
+      .all(L.addDaysStr(t, -89), t) : [];
+    const daily90Map = {};
+    for (let i = 89; i >= 0; i--) {
+      const ds = L.addDaysStr(t, -i);
+      daily90Map[ds] = { d: ds, total: 0 };
+    }
+    for (const r of daily90Rows) if (daily90Map[r.d]) daily90Map[r.d].total = L.round2(r.total);
+
+    // Real monthly subscription performance buckets across the active month (1-7, 8-14, 15-21, 22-end)
+    const monthDays = new Date(Number(t.slice(0, 4)), Number(t.slice(5, 7)), 0).getDate();
+    const mShort = new Date(Date.UTC(Number(t.slice(0, 4)), Number(t.slice(5, 7)) - 1, 15))
+      .toLocaleString('en-GB', { month: 'short', timeZone: 'UTC' });
+    const allSubs = db.prepare("SELECT status, start_date, expiry_date FROM monthly_subscriptions").all();
+    const monthlyBuckets = [
+      { label: `${mShort} 1-7`, s: 1, e: 7 },
+      { label: `${mShort} 8-14`, s: 8, e: 14 },
+      { label: `${mShort} 15-21`, s: 15, e: 21 },
+      { label: `${mShort} 22-${monthDays}`, s: 22, e: monthDays }
+    ].map(b => {
+      const ym = t.slice(0, 8);
+      const bStart = `${ym}${String(b.s).padStart(2, '0')}`;
+      const bEnd = `${ym}${String(b.e).padStart(2, '0')}`;
+      let active = 0, expiring = 0;
+      for (const s of allSubs) {
+        if (s.status !== 'voided' && s.start_date <= bEnd && s.expiry_date >= bStart) active++;
+        if (s.expiry_date >= bStart && s.expiry_date <= bEnd) expiring++;
+      }
+      return { label: b.label, active, expiring };
+    });
+
+    const catDist = db.prepare(`SELECT c.name, c.kind, COUNT(*) count FROM parking_sessions s
+      JOIN parking_categories c ON c.id = s.category_id
+      WHERE s.status = 'active' GROUP BY c.id ORDER BY count DESC`).all();
+
     const weeklyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-W%W', paid_at, '+180 minutes') w, COALESCE(SUM(amount),0) total FROM payments
       WHERE date(paid_at, '+180 minutes') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY w ORDER BY w`)
       .all(L.addDaysStr(t, -55), t) : [];
@@ -1920,12 +1957,15 @@ function registerOpsRoutes(app, ctx) {
         expired: monthlyExpired,
         new_this_month: monthlyNewMonth,
         revenue_month: canSeeFinance ? L.round2(monthlyRevMonth) : null,
+        buckets: monthlyBuckets,
         expiring: expiring.map(s => ({ ...s, days_remaining: L.diffDaysStr(t, s.expiry_date) }))
       },
+      category_distribution: catDist,
       variance_today: canSeeFinance ? L.round2(variance) : null,
       revenue_series: series,
       revenue_series_daily: Object.values(dailyMap),
       revenue_series_daily30: Object.values(daily30Map),
+      revenue_series_daily90: Object.values(daily90Map),
       revenue_series_weekly: weeklyRows.map(r => ({ label: r.w, total: L.round2(r.total) })),
       revenue_series_monthly: monthlyRows.map(r => ({ label: r.ym, total: L.round2(r.total) })),
       traffic_series: trafficSeries,
