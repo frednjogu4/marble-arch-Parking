@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS users (
   role_id INTEGER NOT NULL REFERENCES roles(id),
   active INTEGER NOT NULL DEFAULT 1,
   must_change_password INTEGER NOT NULL DEFAULT 0,
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
@@ -489,6 +490,49 @@ CREATE TABLE IF NOT EXISTS gate_logs (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gate_created ON gate_logs(created_at);
+
+-- Server-side session revocation list (populated on logout / password change).
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id),
+  reason TEXT NOT NULL DEFAULT 'logout',
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at);
+
+-- Idempotency store to prevent duplicate ticket/payment creation during retries or offline sync replay.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  user_id INTEGER REFERENCES users(id),
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idemp_created ON idempotency_keys(created_at);
+
+-- SQLite online backup & restore verification ledger.
+CREATE TABLE IF NOT EXISTS backup_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  filename TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_type IN ('manual','scheduled','pre_migration')),
+  status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok','failed','pruned')),
+  integrity_ok INTEGER NOT NULL DEFAULT 0,
+  fk_ok INTEGER NOT NULL DEFAULT 0,
+  restore_verified_at TEXT,
+  restore_status TEXT DEFAULT '',
+  error_message TEXT DEFAULT '',
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backup_created ON backup_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_payments_ref ON payments(reference);
+CREATE INDEX IF NOT EXISTS idx_sessions_status_entry ON parking_sessions(status, entry_time);
 `;
 
 const DEFAULT_CATEGORIES = [
@@ -516,73 +560,78 @@ const DEFAULT_PACKAGES = [
 async function seed(db) {
   const now = new Date().toISOString();
   const roleCount = db.prepare('SELECT COUNT(*) c FROM roles').get().c;
-  if (roleCount > 0) return; // already seeded
+  if (roleCount > 0) return 'already-seeded'; // already seeded — never re-seed or overwrite
 
   // Never create a production administrator with a public default password.
   if (process.env.NODE_ENV === 'production' && (!process.env.SEED_ADMIN_PASSWORD || process.env.SEED_ADMIN_PASSWORD.length < 12 || process.env.SEED_ADMIN_PASSWORD === 'Admin@123')) {
     throw new Error('Set SEED_ADMIN_PASSWORD to a strong password of at least 12 characters before initializing a production database.');
   }
 
-  const insRole = db.prepare('INSERT INTO roles (name, description, created_at) VALUES (?,?,?)');
-  const insPerm = db.prepare('INSERT INTO permissions (code, description) VALUES (?,?)');
-  const insRP = db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?,?)');
-  const roleIds = {};
-  for (const name of Object.keys(ROLE_PERMS)) {
-    const r = insRole.run(name, name, now);
-    roleIds[name] = Number(r.lastInsertRowid);
-  }
-  const permIds = {};
-  for (const [code, desc] of PERMISSIONS) {
-    const r = insPerm.run(code, desc);
-    permIds[code] = Number(r.lastInsertRowid);
-  }
-  for (const [role, codes] of Object.entries(ROLE_PERMS)) {
-    const list = codes.includes('*') ? PERMISSIONS.map(p => p[0]) : codes;
-    for (const code of list) insRP.run(roleIds[role], permIds[code]);
-  }
-
-  // Default administrator (must change password on first login).
+  // Compute bcrypt hashes BEFORE acquiring SQLite write lock to keep the transaction short.
   const adminHash = await hashPassword(process.env.SEED_ADMIN_PASSWORD || 'Admin@123');
-  db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,1,1,?,?)`).run(
-    'System Administrator', 'admin', 'admin@marblearchhotel.co.ke', '', adminHash, roleIds['Administrator'], now, now
-  );
-  // Labelled demo accounts for each operational role.
-  const demos = [
-    ['Demo Manager', 'manager', 'Manager'], ['Demo Controller', 'controller', 'Controller'],
-    ['Demo Supervisor', 'supervisor', 'Supervisor'], ['Demo Cashier', 'cashier', 'Cashier'],
-    ['Demo Attendant', 'attendant', 'Parking Attendant'], ['Demo Security', 'security', 'Security'],
-    ['Demo Accounts', 'accounts', 'Accounts']
-  ];
   const demoHash = process.env.NODE_ENV === 'production' ? null : await hashPassword('Demo@123');
-  const insUser = db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,1,1,?,?)`);
-  for (const [name, uname, role] of (demoHash ? demos : [])) {
-    insUser.run(name, uname, `${uname}@marblearchhotel.co.ke`, '', demoHash, roleIds[role], now, now);
-  }
 
-  // Hotel settings defaults.
-  db.prepare(`INSERT INTO hotel_settings (id, hotel_name, address, phones, email, website, registration_details,
-    parking_department, parking_location, total_spaces, daily_rate, hourly_enabled, hourly_rate,
-    grace_period_minutes, currency, receipt_footer, terms, updated_at)
-    VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    'Marble Arch Hotel Nairobi',
-    'Marble Arch Hotel, Nairobi, Kenya',
-    '+254 20 0000000',
-    'parking@marblearchhotel.co.ke',
-    'https://marblearchhotel.co.ke',
-    '',
-    'Parking Department',
-    'Marble Arch Hotel Nairobi - Basement & Surface Parking',
-    150, 400, 0, 100, 15, 'KES',
-    'Thank you for parking at Marble Arch Hotel Nairobi.',
-    'Vehicles are parked at owners risk. Please retain your ticket. Unpaid vehicles will not be released.',
-    now
-  );
+  const runSeedTx = db.transaction(() => {
+    // Re-check inside write lock for concurrent first-run safety.
+    if (db.prepare('SELECT COUNT(*) c FROM roles').get().c > 0) return 'already-seeded';
 
-  // Parking spaces P-001..P-150 (140 standard, 8 reserved, 2 out of service).
-  const insSpace = db.prepare(`INSERT INTO parking_spaces (code, zone, space_type, status, created_at, updated_at) VALUES (?,?,?,?,?,?)`);
-  const mkSpaces = db.transaction(() => {
+    const insRole = db.prepare('INSERT INTO roles (name, description, created_at) VALUES (?,?,?)');
+    const insPerm = db.prepare('INSERT INTO permissions (code, description) VALUES (?,?)');
+    const insRP = db.prepare('INSERT INTO role_permissions (role_id, permission_id) VALUES (?,?)');
+    const roleIds = {};
+    for (const name of Object.keys(ROLE_PERMS)) {
+      const r = insRole.run(name, name, now);
+      roleIds[name] = Number(r.lastInsertRowid);
+    }
+    const permIds = {};
+    for (const [code, desc] of PERMISSIONS) {
+      const r = insPerm.run(code, desc);
+      permIds[code] = Number(r.lastInsertRowid);
+    }
+    for (const [role, codes] of Object.entries(ROLE_PERMS)) {
+      const list = codes.includes('*') ? PERMISSIONS.map(p => p[0]) : codes;
+      for (const code of list) insRP.run(roleIds[role], permIds[code]);
+    }
+
+    // Default administrator (must change password on first login).
+    db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, token_version, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,1,1,1,?,?)`).run(
+      'System Administrator', 'admin', 'admin@marblearchhotel.co.ke', '', adminHash, roleIds['Administrator'], now, now
+    );
+    // Labelled demo accounts for each operational role (non-production only).
+    const demos = [
+      ['Demo Manager', 'manager', 'Manager'], ['Demo Controller', 'controller', 'Controller'],
+      ['Demo Supervisor', 'supervisor', 'Supervisor'], ['Demo Cashier', 'cashier', 'Cashier'],
+      ['Demo Attendant', 'attendant', 'Parking Attendant'], ['Demo Security', 'security', 'Security'],
+      ['Demo Accounts', 'accounts', 'Accounts']
+    ];
+    const insUser = db.prepare(`INSERT INTO users (full_name, username, email, phone, password_hash, role_id, active, must_change_password, token_version, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,1,1,1,?,?)`);
+    for (const [name, uname, role] of (demoHash ? demos : [])) {
+      insUser.run(name, uname, `${uname}@marblearchhotel.co.ke`, '', demoHash, roleIds[role], now, now);
+    }
+
+    // Hotel settings defaults.
+    db.prepare(`INSERT INTO hotel_settings (id, hotel_name, address, phones, email, website, registration_details,
+      parking_department, parking_location, total_spaces, daily_rate, hourly_enabled, hourly_rate,
+      grace_period_minutes, currency, receipt_footer, terms, updated_at)
+      VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      'Marble Arch Hotel Nairobi',
+      'Marble Arch Hotel, Nairobi, Kenya',
+      '+254 20 0000000',
+      'parking@marblearchhotel.co.ke',
+      'https://marblearchhotel.co.ke',
+      '',
+      'Parking Department',
+      'Marble Arch Hotel Nairobi - Basement & Surface Parking',
+      150, 400, 0, 100, 15, 'KES',
+      'Thank you for parking at Marble Arch Hotel Nairobi.',
+      'Vehicles are parked at owners risk. Please retain your ticket. Unpaid vehicles will not be released.',
+      now
+    );
+
+    // Parking spaces P-001..P-150 (140 standard, 8 reserved, 2 out of service).
+    const insSpace = db.prepare(`INSERT INTO parking_spaces (code, zone, space_type, status, created_at, updated_at) VALUES (?,?,?,?,?,?)`);
     for (let i = 1; i <= 150; i++) {
       const code = 'P-' + String(i).padStart(3, '0');
       const zone = i <= 50 ? 'A' : i <= 100 ? 'B' : 'C';
@@ -591,22 +640,31 @@ async function seed(db) {
       if (i >= 149) { status = 'out_of_service'; }
       insSpace.run(code, zone, type, status, now, now);
     }
+
+    const insCat = db.prepare('INSERT INTO parking_categories (code, name, kind, description, active) VALUES (?,?,?,?,1)');
+    for (const c of DEFAULT_CATEGORIES) insCat.run(c[0], c[1], c[2], c[3]);
+
+    const insPkg = db.prepare(`INSERT INTO monthly_packages (name, price, validity_days, reserved_space, vehicle_limit, benefits, active, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?)`);
+    for (const p of DEFAULT_PACKAGES) insPkg.run(p[0], p[1], p[2], p[3], p[4], p[5], p[6], now, now);
+
+    // One clearly-labelled inactive sample promotion (not applied to anything).
+    db.prepare(`INSERT INTO promotions (name, kind, value, conditions, active, created_by, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run('SAMPLE - Weekend 10% Off (inactive)', 'percentage', 10, '{}', 0, 1, now, now);
+
+    db.prepare(`INSERT INTO audit_logs (user_id, username, role, action, module, record_id, new_value, created_at)
+      VALUES (1,'admin','Administrator','seed','system','',?,?)`).run('Initial database seed completed', now);
+    return 'seeded';
   });
-  mkSpaces();
 
-  const insCat = db.prepare('INSERT INTO parking_categories (code, name, kind, description, active) VALUES (?,?,?,?,1)');
-  for (const c of DEFAULT_CATEGORIES) insCat.run(c[0], c[1], c[2], c[3]);
-
-  const insPkg = db.prepare(`INSERT INTO monthly_packages (name, price, validity_days, reserved_space, vehicle_limit, benefits, active, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?)`);
-  for (const p of DEFAULT_PACKAGES) insPkg.run(p[0], p[1], p[2], p[3], p[4], p[5], p[6], now, now);
-
-  // One clearly-labelled inactive sample promotion (not applied to anything).
-  db.prepare(`INSERT INTO promotions (name, kind, value, conditions, active, created_by, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?,?)`).run('SAMPLE - Weekend 10% Off (inactive)', 'percentage', 10, '{}', 0, 1, now, now);
-
-  db.prepare(`INSERT INTO audit_logs (user_id, username, role, action, module, record_id, new_value, created_at)
-    VALUES (1,'admin','Administrator','seed','system','',?,?)`).run('Initial database seed completed', now);
+  try {
+    return runSeedTx();
+  } catch (err) {
+    if (err && /UNIQUE constraint failed/i.test(err.message)) {
+      if (db.prepare('SELECT COUNT(*) c FROM roles').get().c > 0) return 'already-seeded';
+    }
+    throw err;
+  }
 }
 
 // Lightweight forward migration for existing DB files: CREATE TABLE IF NOT
@@ -627,6 +685,7 @@ function migrate(db) {
   ensure('parking_sessions', 'lost_id_number', "TEXT NOT NULL DEFAULT ''");
   ensure('discounts', 'validation_code', "TEXT NOT NULL DEFAULT ''");
   ensure('hotel_settings', 'lost_ticket_fee', 'REAL NOT NULL DEFAULT 1000');
+  ensure('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
   db.exec('CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments(invoice_id)');
   // Sync any permissions added to auth.js after the original seed.
   try {
@@ -659,6 +718,7 @@ async function openDatabase(dbPath) {
   // losing every transaction it held; DELETE mode commits straight into
   // parking.db so that failure mode cannot happen.)
   try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+  db.pragma('busy_timeout = 5000');
   db.pragma('journal_mode = DELETE');
   db.pragma('synchronous = FULL');
   db.pragma('foreign_keys = ON');
@@ -676,4 +736,35 @@ async function openDatabase(dbPath) {
   return db;
 }
 
-module.exports = { openDatabase, SCHEMA };
+function checkDatabaseHealth(db, dbPath) {
+  const integrityRows = db.pragma('integrity_check');
+  const integrityOk = integrityRows.length === 1 && integrityRows[0].integrity_check === 'ok';
+  const fkRows = db.pragma('foreign_key_check');
+  const fkOk = fkRows.length === 0;
+  const journalMode = db.pragma('journal_mode', { simple: true });
+  const foreignKeys = db.pragma('foreign_keys', { simple: true }) === 1;
+  const synchronous = db.pragma('synchronous', { simple: true });
+  let sizeBytes = 0;
+  try {
+    if (dbPath && fs.existsSync(dbPath)) sizeBytes = fs.statSync(dbPath).size;
+  } catch {}
+  const tables = ['users', 'customers', 'vehicles', 'parking_spaces', 'parking_sessions', 'payments', 'monthly_subscriptions', 'shifts', 'invoices', 'refunds', 'audit_logs', 'backup_logs'];
+  const counts = {};
+  for (const t of tables) {
+    try { counts[t] = db.prepare(`SELECT COUNT(*) c FROM ${t}`).get().c; } catch { counts[t] = null; }
+  }
+  return {
+    integrity_ok: integrityOk,
+    integrity_detail: integrityRows.map(r => r.integrity_check),
+    fk_ok: fkOk,
+    fk_violations: fkRows.slice(0, 20),
+    journal_mode: journalMode,
+    foreign_keys_enabled: foreignKeys,
+    synchronous,
+    size_bytes: sizeBytes,
+    table_counts: counts,
+    checked_at: new Date().toISOString()
+  };
+}
+
+module.exports = { openDatabase, checkDatabaseHealth, SCHEMA };

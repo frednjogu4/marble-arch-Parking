@@ -9,17 +9,56 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
-const { openDatabase } = require('./db');
-const { verifyToken, signToken, hashPassword, checkPassword, expandPermissions, PERMISSIONS, ROLE_PERMS, validateProductionEnv } = require('./auth');
+const { openDatabase, checkDatabaseHealth } = require('./db');
+const {
+  verifyToken, signToken, hashPassword, checkPassword, expandPermissions,
+  PERMISSIONS, ROLE_PERMS, validateProductionEnv,
+  SESSION_COOKIE, CSRF_COOKIE, JWT_EXPIRES_MS, DUMMY_BCRYPT_HASH,
+  parseCookies, setAuthCookies, clearAuthCookies, timingSafeEqualStr
+} = require('./auth');
 const L = require('./lib');
 const { registerOpsRoutes } = require('./routes');
+const { defaultBackupDir, createOnlineBackup, testRestoreInTemp, reconcileFinancialSnapshot } = require('./backup');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'parking.db');
 
-function createApp(db) {
+function pruneSecurityTables(db) {
+  try {
+    const now = L.nowIso();
+    db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(now);
+    const idempCutoff = new Date(Date.now() - 7 * 86400000).toISOString();
+    db.prepare('DELETE FROM idempotency_keys WHERE created_at < ?').run(idempCutoff);
+  } catch {}
+}
+
+function createApp(db, opts = {}) {
+  const dbPath = opts.dbPath || DB_PATH;
+  const backupDir = opts.backupDir || defaultBackupDir(dbPath);
+  const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.set('trust proxy', 1);
-  app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
+  app.disable('x-powered-by');
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        fontSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'"],
+        frameSrc: ["'self'", 'blob:'],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'self'"],
+        ...(isProd ? { upgradeInsecureRequests: [] } : { upgradeInsecureRequests: null })
+      }
+    },
+    crossOriginEmbedderPolicy: false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    hsts: isProd ? { maxAge: 31536000, includeSubDomains: true } : false
+  }));
   // CORS: the production UI is served by THIS same origin (static dist), so
   // same-origin requests need no CORS headers at all. Production therefore
   // sends NO cross-origin allowance unless the owner explicitly allow-lists
@@ -27,30 +66,68 @@ function createApp(db) {
   // local tooling (vite proxy is same-origin anyway).
   const corsOriginList = String(process.env.CORS_ORIGINS || '')
     .split(',').map((s) => s.trim()).filter(Boolean);
-  const corsOpts = process.env.NODE_ENV === 'production'
-    ? (corsOriginList.length ? { origin: corsOriginList } : { origin: false })
-    : {};
+  const corsOpts = isProd
+    ? (corsOriginList.length ? { origin: corsOriginList, credentials: true } : { origin: false })
+    : { origin: true, credentials: true };
   app.use(cors(corsOpts));
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '1mb' }));
   app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 2000, standardHeaders: true, legacyHeaders: false }));
 
+  const sensitiveLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: Math.max(10, Number(process.env.SENSITIVE_RATE_LIMIT_MAX) || 60),
+    standardHeaders: true,
+    legacyHeaders: false
+  });
+
   // ---------- auth middleware ----------
+  function extractAuthToken(req) {
+    const h = req.headers.authorization || '';
+    if (h.startsWith('Bearer ')) return { token: h.slice(7).trim(), source: 'header' };
+    const x = req.headers['x-auth-token'] || '';
+    if (x) {
+      const s = String(x).trim();
+      return { token: s.startsWith('Bearer ') ? s.slice(7).trim() : s, source: 'header' };
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE]) return { token: cookies[SESSION_COOKIE], source: 'cookie', cookies };
+    return { token: null, source: null, cookies };
+  }
+
   async function requireAuth(req, res, next) {
     try {
-      const h = req.headers.authorization || '';
-      let token = h.startsWith('Bearer ') ? h.slice(7) : null;
-      // Redundant transport: some proxies strip `authorization`; accept the
-      // same token as `x-auth-token` (sent alongside by the web client).
-      if (!token) {
-        const x = req.headers['x-auth-token'] || '';
-        token = String(x).startsWith('Bearer ') ? String(x).slice(7) : (String(x) || null);
-      }
+      const { token, source, cookies } = extractAuthToken(req);
       if (!token) throw L.ApiError.unauth();
       let payload;
       try { payload = verifyToken(token); } catch { throw L.ApiError.unauth('Session expired. Please login again.'); }
+
+      // Check server-side revocation list (logout / security revocation).
+      if (payload.jti) {
+        const revoked = db.prepare('SELECT jti FROM revoked_tokens WHERE jti = ?').get(payload.jti);
+        if (revoked) throw L.ApiError.unauth('Session has been revoked. Please login again.');
+      }
+
       const u = db.prepare(`SELECT u.*, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id
         WHERE u.id = ? AND u.active = 1 AND u.deleted_at IS NULL`).get(payload.sub);
       if (!u) throw L.ApiError.unauth('Account is disabled');
+
+      // Check token_version: invalidated when password changes, resets, or user is deactivated.
+      const dbVer = Number(u.token_version || 1);
+      const tokVer = payload.ver == null ? 1 : Number(payload.ver);
+      if (tokVer !== dbVer) throw L.ApiError.unauth('Session invalidated. Please login again.');
+
+      // Double-submit CSRF protection for state-changing requests authenticated via cookie.
+      const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+      if (source === 'cookie' && mutating) {
+        const csrfCookie = (cookies && cookies[CSRF_COOKIE]) || '';
+        const csrfHeader = String(req.headers['x-csrf-token'] || '');
+        if (!csrfCookie || !csrfHeader || !timingSafeEqualStr(csrfCookie, csrfHeader)) {
+          throw new L.ApiError(403, 'CSRF_INVALID', 'Invalid or missing CSRF token. Please refresh and try again.');
+        }
+      }
+
+      req.authPayload = payload;
+      req.authSource = source;
       req.user = { ...L.userPublic(u), permissions: expandPermissions(u.role_name) };
       next();
     } catch (e) { next(e); }
@@ -63,7 +140,35 @@ function createApp(db) {
       next(L.ApiError.forbidden());
     };
   }
-  const ctx = { db, requireAuth, requirePerm };
+  // Idempotency middleware for offline sync replay & double-click protection.
+  function idempotent(req, res, next) {
+    const rawKey = req.headers['idempotency-key'];
+    if (!rawKey) return next();
+    const key = String(rawKey).trim().slice(0, 128);
+    if (key.length < 8) return next();
+    const scopedKey = `${req.user ? req.user.id : 0}:${req.method}:${req.path}:${key}`;
+    const existing = db.prepare('SELECT status_code, response_json FROM idempotency_keys WHERE key = ?').get(scopedKey);
+    if (existing) {
+      res.set('X-Idempotent-Replay', 'true');
+      return res.status(existing.status_code).json(JSON.parse(existing.response_json));
+    }
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        try {
+          db.prepare(`INSERT OR IGNORE INTO idempotency_keys (key, method, path, user_id, status_code, response_json, created_at)
+            VALUES (?,?,?,?,?,?,?)`).run(
+            scopedKey, req.method, req.path, req.user ? req.user.id : null,
+            res.statusCode, JSON.stringify(body), L.nowIso()
+          );
+        } catch {}
+      }
+      return origJson(body);
+    };
+    return next();
+  }
+
+  const ctx = { db, requireAuth, requirePerm, idempotent, dbPath, backupDir };
 
   // Landing + health: this port serves the JSON API only (the web UI runs on :5173).
   app.get('/', (req, res) => {
@@ -101,10 +206,19 @@ function createApp(db) {
       WHERE lower(u.username) = lower(?) AND u.active = 1 AND u.deleted_at IS NULL`).get(uname);
     if (!u) throw L.ApiError.bad('NO_AUTO_USER', 'Auto-login user not found or disabled');
     const user = { ...L.userPublic(u), permissions: expandPermissions(u.role_name) };
+    const token = signToken({ ...user, token_version: u.token_version });
+    setAuthCookies(req, res, token);
     L.audit(db, { ...req, user }, 'login_auto', 'auth', String(u.id), '', u.username + ' (NO LOGIN mode)');
-    res.json({ token: signToken(user), user });
+    res.json({ token, user });
   }));
-  const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false });
+  const loginMax = Math.max(5, Number(process.env.LOGIN_RATE_LIMIT_MAX) || 20);
+  const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: loginMax,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: { code: 'RATE_LIMITED', message: 'Too many login attempts. Please wait 15 minutes and try again.' } }
+  });
   app.post('/api/auth/login', loginLimiter, L.ah(async (req, res) => {
     const { username, password } = req.body || {};
     const openAccess = OPEN_ACCESS();
@@ -113,34 +227,68 @@ function createApp(db) {
       WHERE lower(u.username) = lower(?) AND u.deleted_at IS NULL`).get(String(username).trim());
     let authed = false;
     if (u && u.active) {
-      authed = openAccess ? true : await checkPassword(password || '', u.password_hash);
+      authed = openAccess ? true : await checkPassword(String(password || ''), u.password_hash);
+    } else if (!openAccess) {
+      // Constant-time mitigation against username enumeration via timing.
+      await checkPassword(String(password || ''), DUMMY_BCRYPT_HASH);
     }
     if (!authed) {
       L.audit(db, req, 'login_failed', 'auth', String(username).slice(0, 60), '', '');
       throw new L.ApiError(401, 'INVALID_CREDENTIALS', 'Invalid username or password');
     }
+    pruneSecurityTables(db);
     const user = { ...L.userPublic(u), permissions: expandPermissions(u.role_name) };
+    const token = signToken({ ...user, token_version: u.token_version });
+    setAuthCookies(req, res, token);
     L.audit(db, { ...req, user }, openAccess ? 'login_open_access' : 'login', 'auth', String(u.id), '',
       u.username + (openAccess ? ' (NO PASSWORD - temporary open access)' : ''));
-    res.json({ token: signToken(user), user });
+    res.json({ token, user });
   }));
 
   app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: req.user }));
+  app.post('/api/auth/refresh', requireAuth, L.ah(async (req, res) => {
+    // Rotate token: revoke old JTI and issue a fresh token/cookie.
+    if (req.authPayload && req.authPayload.jti) {
+      const expIso = req.authPayload.exp
+        ? new Date(req.authPayload.exp * 1000).toISOString()
+        : new Date(Date.now() + JWT_EXPIRES_MS).toISOString();
+      db.prepare('INSERT OR IGNORE INTO revoked_tokens (jti, user_id, reason, expires_at, revoked_at) VALUES (?,?,?,?,?)')
+        .run(req.authPayload.jti, req.user.id, 'refresh', expIso, L.nowIso());
+    }
+    const u = db.prepare('SELECT token_version FROM users WHERE id = ?').get(req.user.id);
+    const token = signToken({ ...req.user, token_version: u ? u.token_version : 1 });
+    setAuthCookies(req, res, token);
+    res.json({ token, user: req.user });
+  }));
   app.post('/api/auth/logout', requireAuth, L.ah(async (req, res) => {
+    if (req.authPayload && req.authPayload.jti) {
+      const expIso = req.authPayload.exp
+        ? new Date(req.authPayload.exp * 1000).toISOString()
+        : new Date(Date.now() + JWT_EXPIRES_MS).toISOString();
+      db.prepare('INSERT OR IGNORE INTO revoked_tokens (jti, user_id, reason, expires_at, revoked_at) VALUES (?,?,?,?,?)')
+        .run(req.authPayload.jti, req.user.id, 'logout', expIso, L.nowIso());
+    }
+    clearAuthCookies(req, res);
     L.audit(db, req, 'logout', 'auth', String(req.user.id), '', '');
     res.json({ ok: true });
   }));
-  app.post('/api/auth/change-password', requireAuth, L.ah(async (req, res) => {
+  app.post('/api/auth/change-password', requireAuth, sensitiveLimiter, L.ah(async (req, res) => {
     const { current_password, new_password } = req.body || {};
     if (!new_password || String(new_password).length < 8)
       throw L.ApiError.bad('WEAK_PASSWORD', 'New password must be at least 8 characters');
+    if (String(new_password) === String(current_password || ''))
+      throw L.ApiError.bad('WEAK_PASSWORD', 'New password must differ from the current password');
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
     if (!(await checkPassword(current_password || '', u.password_hash)))
       throw L.ApiError.bad('WRONG_PASSWORD', 'Current password is incorrect');
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?')
-      .run(await hashPassword(new_password), L.nowIso(), req.user.id);
-    L.audit(db, req, 'password_change', 'users', String(req.user.id), '', '');
-    res.json({ ok: true });
+    const nextVer = Number(u.token_version || 1) + 1;
+    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, token_version = ?, updated_at = ? WHERE id = ?')
+      .run(await hashPassword(new_password), nextVer, L.nowIso(), req.user.id);
+    // Issue a fresh session for the current user while invalidating all other sessions.
+    const freshToken = signToken({ ...req.user, token_version: nextVer });
+    setAuthCookies(req, res, freshToken);
+    L.audit(db, req, 'password_change', 'users', String(req.user.id), '', 'other sessions revoked');
+    res.json({ ok: true, token: freshToken });
   }));
 
   // ---------- roles ----------
@@ -195,25 +343,28 @@ function createApp(db) {
     }
     if (id === req.user.id && active === 0) throw L.ApiError.bad('INVALID', 'You cannot deactivate your own account');
     const before = JSON.stringify(L.userPublic({ ...u, role_name: '' }));
-    db.prepare('UPDATE users SET full_name = COALESCE(?, full_name), email = COALESCE(?, email), phone = COALESCE(?, phone), role_id = COALESCE(?, role_id), active = COALESCE(?, active), updated_at = ? WHERE id = ?')
-      .run(full_name ?? null, email ?? null, phone ?? null, role_id ?? null, active ?? null, L.nowIso(), id);
-    L.audit(db, req, 'user_update', 'users', String(id), before, JSON.stringify(req.body));
+    // Revoke existing sessions if role changed or account deactivated.
+    const bumpVer = (active === 0 || (role_id != null && Number(role_id) !== u.role_id)) ? 1 : 0;
+    db.prepare('UPDATE users SET full_name = COALESCE(?, full_name), email = COALESCE(?, email), phone = COALESCE(?, phone), role_id = COALESCE(?, role_id), active = COALESCE(?, active), token_version = token_version + ?, updated_at = ? WHERE id = ?')
+      .run(full_name ?? null, email ?? null, phone ?? null, role_id ?? null, active ?? null, bumpVer, L.nowIso(), id);
+    const safeNew = JSON.stringify({ full_name, email, phone, role_id, active });
+    L.audit(db, req, 'user_update', 'users', String(id), before, safeNew);
     res.json({ ok: true });
   }));
 
-  app.post('/api/users/:id/reset-password', requireAuth, requirePerm('users.manage'), L.ah(async (req, res) => {
+  app.post('/api/users/:id/reset-password', requireAuth, requirePerm('users.manage'), sensitiveLimiter, L.ah(async (req, res) => {
     const id = Number(req.params.id);
     const u = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(id);
     if (!u) throw L.ApiError.notFound('User');
     const { password } = req.body || {};
     if (!password || String(password).length < 8) throw L.ApiError.bad('WEAK_PASSWORD', 'Password must be at least 8 characters');
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?')
+    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, token_version = token_version + 1, updated_at = ? WHERE id = ?')
       .run(await hashPassword(password), L.nowIso(), id);
-    L.audit(db, req, 'password_reset', 'users', String(id), '', '');
+    L.audit(db, req, 'password_reset', 'users', String(id), '', 'sessions revoked');
     res.json({ ok: true });
   }));
 
-  app.delete('/api/users/:id', requireAuth, requirePerm('users.manage'), L.ah(async (req, res) => {
+  app.delete('/api/users/:id', requireAuth, requirePerm('users.manage'), sensitiveLimiter, L.ah(async (req, res) => {
     const id = Number(req.params.id);
     if (id === req.user.id) throw L.ApiError.bad('INVALID', 'You cannot delete your own account');
     const u = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(id);
@@ -222,8 +373,8 @@ function createApp(db) {
       WHERE r.name = 'Administrator' AND u.active = 1 AND u.deleted_at IS NULL AND u.id != ?`).get(id).c;
     const uRole = db.prepare('SELECT name FROM roles WHERE id = ?').get(u.role_id).name;
     if (uRole === 'Administrator' && admins < 1) throw L.ApiError.bad('LAST_ADMIN', 'Cannot remove the last administrator');
-    db.prepare('UPDATE users SET active = 0, deleted_at = ?, updated_at = ? WHERE id = ?').run(L.nowIso(), L.nowIso(), id);
-    L.audit(db, req, 'user_delete', 'users', String(id), u.username, 'soft-deleted');
+    db.prepare('UPDATE users SET active = 0, deleted_at = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?').run(L.nowIso(), L.nowIso(), id);
+    L.audit(db, req, 'user_delete', 'users', String(id), u.username, 'soft-deleted; sessions revoked');
     res.json({ ok: true });
   }));
 
@@ -353,6 +504,55 @@ function createApp(db) {
   // Operational routes (sessions, payments, monthly, shifts, recon, reports...).
   registerOpsRoutes(app, ctx);
 
+  // ---------- database health & backup management (Administrator / settings.manage) ----------
+  app.get('/api/admin/db/health', requireAuth, requirePerm('settings.manage'), (req, res) => {
+    res.json({
+      data: checkDatabaseHealth(db, dbPath),
+      financial: reconcileFinancialSnapshot(db)
+    });
+  });
+
+  app.get('/api/admin/backups', requireAuth, requirePerm('settings.manage'), (req, res) => {
+    const logs = db.prepare('SELECT b.*, u.username AS created_by_name FROM backup_logs b LEFT JOIN users u ON u.id = b.created_by ORDER BY b.id DESC LIMIT 100').all();
+    res.json({
+      data: logs,
+      backup_dir_configured: Boolean(process.env.BACKUP_DIR),
+      retention_days: Number(process.env.BACKUP_RETENTION_DAYS) || 30,
+      keep_min: Number(process.env.BACKUP_KEEP_MIN) || 7,
+      schedule_hours: Number(process.env.BACKUP_SCHEDULE_HOURS) || 0,
+      health: checkDatabaseHealth(db, dbPath),
+      financial: reconcileFinancialSnapshot(db)
+    });
+  });
+
+  app.post('/api/admin/backups/run', requireAuth, requirePerm('settings.manage'), sensitiveLimiter, L.ah(async (req, res) => {
+    const result = await createOnlineBackup(db, {
+      dbPath,
+      backupDir,
+      triggerType: 'manual',
+      createdBy: req.user.id
+    });
+    L.audit(db, req, 'backup_create', 'backups', String(result.id), '', `${result.filename} (${result.size_bytes} bytes, status=${result.status})`);
+    res.status(result.status === 'ok' ? 201 : 500).json({ data: result });
+  }));
+
+  app.post('/api/admin/backups/:id/verify', requireAuth, requirePerm('settings.manage'), sensitiveLimiter, L.ah(async (req, res) => {
+    const id = Number(req.params.id);
+    const row = db.prepare('SELECT * FROM backup_logs WHERE id = ?').get(id);
+    if (!row) throw L.ApiError.notFound('Backup record');
+    if (row.status === 'pruned') throw L.ApiError.bad('BACKUP_PRUNED', 'This backup was pruned by retention policy');
+    const resolved = path.resolve(row.file_path);
+    const resolvedDir = path.resolve(backupDir);
+    if (!resolved.startsWith(resolvedDir + path.sep)) throw L.ApiError.forbidden('Invalid backup file path');
+    const activeFin = reconcileFinancialSnapshot(db);
+    const check = testRestoreInTemp(resolved, { expectedSha256: row.sha256, activeFinancial: null });
+    const now = L.nowIso();
+    db.prepare('UPDATE backup_logs SET restore_verified_at = ?, restore_status = ? WHERE id = ?')
+      .run(now, check.ok ? 'verified' : 'failed', id);
+    L.audit(db, req, 'backup_restore_test', 'backups', String(id), row.filename, check.ok ? 'temp restore verified' : 'temp restore failed');
+    res.json({ data: { ...check, active_financial: activeFin, backup_id: id, filename: row.filename } });
+  }));
+
   // ---------- frontend (production single-port) ----------
   const distDir = path.join(__dirname, '..', '..', 'frontend', 'dist');
   if (fs.existsSync(distDir)) {
@@ -369,6 +569,12 @@ function createApp(db) {
     if (err instanceof L.ApiError) {
       return res.status(err.status).json({ error: { code: err.code, message: err.message, details: err.details } });
     }
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Invalid JSON request body.' } });
+    }
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request payload exceeds size limit (1MB).' } });
+    }
     console.error('Unhandled error:', err && err.message);
     res.status(500).json({ error: { code: 'INTERNAL', message: 'Unexpected server error. Please try again.' } });
   });
@@ -382,8 +588,9 @@ async function main() {
   console.log(`Starting Marble Arch Parking API (NODE_ENV=${process.env.NODE_ENV || 'unset'}, PORT=${process.env.PORT || '4000 default'}, entry=backend/src/server.js)`);
   validateProductionEnv();
   const db = await openDatabase(DB_PATH);
-  const app = createApp(db);
+  const app = createApp(db, { dbPath: DB_PATH });
   const port = Number(process.env.PORT || 4000);
+  let backupTimer = null;
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Marble Arch Parking API on :${port} (db: ${DB_PATH})`);
     if (process.env.NODE_ENV === 'production') {
@@ -392,6 +599,18 @@ async function main() {
         + (process.env.SEED_ADMIN_PASSWORD && process.env.SEED_ADMIN_PASSWORD.length >= 12
           ? 'set'
           : 'not set (only required to seed a brand-new database)'));
+    }
+    // Optional scheduled SQLite online backup (e.g. BACKUP_SCHEDULE_HOURS=24).
+    const schedHours = Number(process.env.BACKUP_SCHEDULE_HOURS) || 0;
+    if (schedHours > 0) {
+      const intervalMs = Math.max(1, schedHours) * 3600 * 1000;
+      backupTimer = setInterval(() => {
+        createOnlineBackup(db, { dbPath: DB_PATH, triggerType: 'scheduled' })
+          .then(r => console.log(`Scheduled backup completed: ${r.filename} (${r.status})`))
+          .catch(e => console.error('Scheduled backup failed:', e.message));
+      }, intervalMs);
+      backupTimer.unref();
+      console.log(`Scheduled SQLite backups enabled every ${Math.max(1, schedHours)}h.`);
     }
   });
 
@@ -403,6 +622,7 @@ async function main() {
   const shutdown = (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (backupTimer) clearInterval(backupTimer);
     console.log(`${sig} received: shutting down gracefully...`);
     server.close(() => {
       try { db.close(); } catch { /* already closed */ }

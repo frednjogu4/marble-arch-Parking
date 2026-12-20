@@ -23,6 +23,8 @@ const REPORTS = [
   { id: 'user-activity', label: 'User activity report', fin: false },
   { id: 'discounts', label: 'Discount report', fin: true },
   { id: 'refunds', label: 'Refund report', fin: true },
+  { id: 'outstanding', label: 'Outstanding balances', fin: true },
+  { id: 'attendant-performance', label: 'Attendant performance', fin: false },
   { id: 'audit', label: 'Audit report', fin: false }
 ];
 
@@ -213,6 +215,30 @@ export default function Reports() {
     if (R === 'refunds') {
       return <table className="table table-sm"><thead><tr><th>Time</th><th>Ticket</th><th>Amount</th><th>Reason</th><th>By</th><th>Status</th></tr></thead>
         <tbody>{out.rows.map((r: any) => <tr key={r.id}><td>{fmtDT(r.created_at)}</td><td>{r.ticket_no}</td><td>{fmtMoney(r.amount, cur)}</td><td>{r.reason}</td><td>{r.requested_by_name}</td><td><Badge tone={statusTone(r.status)}>{r.status}</Badge></td></tr>)}</tbody></table>;
+    }
+    if (R === 'outstanding') {
+      return <>
+        <div className="stat-grid stat-grid-sm">
+          <div className="stat stat-warn"><div className="stat-label">Active ticket dues</div><div className="stat-value" style={{ fontSize: 18 }}>{fmtMoney(out.total_due || 0, cur)}</div></div>
+          <div className="stat stat-warn"><div className="stat-label">Unpaid invoices</div><div className="stat-value" style={{ fontSize: 18 }}>{fmtMoney(out.invoice_total || 0, cur)}</div></div>
+        </div>
+        <h4>Active unpaid parking tickets</h4>
+        {!out.rows?.length ? <p className="muted">No unpaid active tickets.</p> : (
+          <table className="table table-sm"><thead><tr><th>Ticket</th><th>Reg</th><th>Space</th><th>Entry</th><th>Base</th><th>Paid</th><th>Due</th></tr></thead>
+            <tbody>{out.rows.map((r: any) => <tr key={r.id}><td>{r.ticket_no}</td><td><b>{r.registration}</b></td><td>{r.space_code || '-'}</td><td>{fmtDT(r.entry_time)}</td><td>{fmtMoney(r.base, cur)}</td><td>{fmtMoney(r.paid, cur)}</td><td><b>{fmtMoney(r.due, cur)}</b></td></tr>)}</tbody></table>
+        )}
+        <h4>Unpaid / partial invoices</h4>
+        {!out.invoices?.length ? <p className="muted">No outstanding invoices.</p> : (
+          <table className="table table-sm"><thead><tr><th>Invoice</th><th>Customer</th><th>Due date</th><th>Total</th><th>Balance</th><th>Status</th></tr></thead>
+            <tbody>{out.invoices.map((r: any) => <tr key={r.id}><td>{r.invoice_no}</td><td>{r.company || r.customer_name}</td><td>{fmtD(r.due_date)}</td><td>{fmtMoney(r.total, cur)}</td><td><b>{fmtMoney(r.balance, cur)}</b></td><td><Badge tone={statusTone(r.status)}>{r.status}</Badge></td></tr>)}</tbody></table>
+        )}
+      </>;
+    }
+    if (R === 'attendant-performance') {
+      return !out.rows?.length ? <p className="muted">No attendant records in this range.</p> : (
+        <table className="table table-sm"><thead><tr><th>Staff</th><th>Role</th><th>Shifts</th><th>Entries</th><th>Exits</th><th>Collected</th></tr></thead>
+          <tbody>{out.rows.map((r: any) => <tr key={r.id}><td><b>{r.full_name}</b> <span className="muted">({r.username})</span></td><td>{r.role_name}</td><td>{r.shifts}</td><td>{r.entries}</td><td>{r.exits}</td><td><b>{fmtMoney(r.collected, cur)}</b></td></tr>)}</tbody></table>
+      );
     }
     if (R === 'audit') {
       return <>

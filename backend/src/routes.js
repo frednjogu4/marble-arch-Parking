@@ -1,6 +1,7 @@
 // Operational routes: sessions, payments, M-Pesa, monthly, shifts, recon, reports.
 const L = require('./lib');
 const mpesa = require('./mpesa');
+const { timingSafeEqualStr } = require('./auth');
 
 const VEHICLE_TYPES = ['Saloon', 'SUV', 'Pickup', 'Van', 'Truck', 'Motorcycle', 'Other'];
 const COMP_CATS = ['accommodation', 'restaurant', 'bar', 'conference', 'staff', 'management', 'vip', 'authorized', 'official'];
@@ -8,6 +9,7 @@ const PAY_METHODS = ['cash', 'mpesa', 'card'];
 
 function registerOpsRoutes(app, ctx) {
   const { db, requireAuth, requirePerm } = ctx;
+  const idempotent = ctx.idempotent || ((req, res, next) => next());
   const hasPerm = (req, code) => (req.user.permissions || []).includes(code);
 
   const sessionDetail = id => {
@@ -33,7 +35,7 @@ function registerOpsRoutes(app, ctx) {
   };
 
   // ================= VEHICLE ENTRY =================
-  app.post('/api/sessions/entry', requireAuth, requirePerm('sessions.entry'), L.ah(async (req, res) => {
+  app.post('/api/sessions/entry', requireAuth, requirePerm('sessions.entry'), idempotent, L.ah(async (req, res) => {
     const b = req.body || {};
     const registration = L.normalizeReg(b.registration);
     const vehicle_type = VEHICLE_TYPES.includes(b.vehicle_type) ? b.vehicle_type : 'Saloon';
@@ -268,7 +270,7 @@ function registerOpsRoutes(app, ctx) {
   }
 
   // Record a (possibly partial) payment against an active session.
-  app.post('/api/sessions/:id/pay', requireAuth, requirePerm('payments.collect'), L.ah(async (req, res) => {
+  app.post('/api/sessions/:id/pay', requireAuth, requirePerm('payments.collect'), idempotent, L.ah(async (req, res) => {
     const id = Number(req.params.id);
     const s = L.sessionById(db, id);
     if (!s || s.status !== 'active') throw L.ApiError.bad('INVALID_SESSION', 'Session is not active');
@@ -308,7 +310,7 @@ function registerOpsRoutes(app, ctx) {
   }));
 
   // Complete exit: record final payments (optional), verify, close, free bay.
-  app.post('/api/sessions/:id/exit', requireAuth, requirePerm('sessions.exit'), L.ah(async (req, res) => {
+  app.post('/api/sessions/:id/exit', requireAuth, requirePerm('sessions.exit'), idempotent, L.ah(async (req, res) => {
     const id = Number(req.params.id);
     const s = L.sessionById(db, id);
     if (!s) throw L.ApiError.notFound('Parking session');
@@ -429,10 +431,10 @@ function registerOpsRoutes(app, ctx) {
     }
   }));
 
-  // Daraja server-to-server callback. No user session; optional shared token.
+  // Daraja server-to-server callback. No user session; optional shared token (constant-time compare).
   app.post('/api/mpesa/callback', L.ah(async (req, res) => {
     const token = process.env.MPESA_CALLBACK_TOKEN;
-    if (token && req.query.token !== token) return res.status(403).json({ ResultCode: 1, ResultDesc: 'Forbidden' });
+    if (token && !timingSafeEqualStr(req.query.token || '', token)) return res.status(403).json({ ResultCode: 1, ResultDesc: 'Forbidden' });
     const cb = mpesa.parseCallback(req.body || {});
     if (cb.checkoutRequestId) {
       const txn = db.prepare('SELECT * FROM payment_transactions WHERE provider_ref = ?').get(cb.checkoutRequestId);
@@ -545,7 +547,7 @@ function registerOpsRoutes(app, ctx) {
     res.json({ data: subWithMeta(s), settings: L.getSettings(db) });
   }));
 
-  app.post('/api/monthly/subscriptions', requireAuth, requirePerm('monthly.manage'), L.ah(async (req, res) => {
+  app.post('/api/monthly/subscriptions', requireAuth, requirePerm('monthly.manage'), idempotent, L.ah(async (req, res) => {
     const b = req.body || {};
     const pkg = db.prepare('SELECT * FROM monthly_packages WHERE id = ? AND active = 1').get(Number(b.package_id));
     if (!pkg) throw L.ApiError.bad('INVALID_PACKAGE', 'Valid active package is required');
@@ -785,7 +787,7 @@ function registerOpsRoutes(app, ctx) {
     const total = db.prepare(`SELECT COUNT(*) c FROM complimentary_authorizations ca ${where}`).get(...args).c;
     const rows = db.prepare(`SELECT ca.*, s.ticket_no, s.registration, s.entry_time, s.exit_time, s.status,
         u.username AS recorded_by_name FROM complimentary_authorizations ca
-parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.recorded_by
+      JOIN parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.recorded_by
       ${where} ORDER BY ca.id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
     const byCat = db.prepare(`SELECT ca.comp_category, COUNT(*) n FROM complimentary_authorizations ca ${where} GROUP BY ca.comp_category`).all(...args);
     res.json({ ...L.pageResult(rows, total, page, pageSize), by_category: byCat });
@@ -886,6 +888,24 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
     return m;
   }
 
+  function shiftMetrics(shift) {
+    const endIso = shift.closed_at || L.nowIso();
+    const entries = db.prepare(`SELECT COUNT(*) c FROM parking_sessions
+      WHERE entry_user_id = ? AND entry_time >= ? AND entry_time <= ? AND status != 'voided'`)
+      .get(shift.user_id, shift.opened_at, endIso).c;
+    const exits = db.prepare(`SELECT COUNT(*) c FROM parking_sessions
+      WHERE exit_user_id = ? AND exit_time >= ? AND exit_time <= ? AND status = 'exited'`)
+      .get(shift.user_id, shift.opened_at, endIso).c;
+    const refundsCash = db.prepare(`SELECT COALESCE(SUM(r.amount),0) t FROM refunds r
+      JOIN payments p ON p.id = r.payment_id
+      WHERE p.shift_id = ? AND p.method = 'cash' AND r.status = 'processed'`).get(shift.id).t || 0;
+    const exp = shift.status === 'closed'
+      ? { cash: shift.expected_cash, mpesa: shift.expected_mpesa, card: shift.expected_card }
+      : shiftExpected(shift.id);
+    const expected_drawer_cash = L.round2(Number(shift.opening_cash || 0) + Number(exp.cash || 0) - Number(refundsCash || 0));
+    return { entries_count: entries, exits_count: exits, refunds_cash: L.round2(refundsCash), expected_drawer_cash, exp };
+  }
+
   app.post('/api/shifts/open', requireAuth, requirePerm('shifts.open'), L.ah(async (req, res) => {
     const existing = L.getOpenShift(db, req.user.id);
     if (existing) throw L.ApiError.conflict('SHIFT_OPEN', `You already have an open shift (#${existing.id}). Close it first.`);
@@ -901,9 +921,13 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
   app.get('/api/shifts/current', requireAuth, (req, res) => {
     const s = L.getOpenShift(db, req.user.id);
     if (!s) return res.json({ data: null });
-    const exp = shiftExpected(s.id);
+    const m = shiftMetrics(s);
     const txns = db.prepare('SELECT COUNT(*) c FROM payments WHERE shift_id = ?').get(s.id).c;
-    res.json({ data: { ...s, expected_live: exp, transaction_count: txns } });
+    res.json({ data: {
+      ...s, expected_live: m.exp, transaction_count: txns,
+      entries_count: m.entries_count, exits_count: m.exits_count,
+      refunds_cash: m.refunds_cash, expected_drawer_cash: m.expected_drawer_cash
+    } });
   });
 
   app.get('/api/shifts', requireAuth, requirePerm('shifts.view'), (req, res) => {
@@ -928,9 +952,7 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
     if (!s) throw L.ApiError.notFound('Shift');
     const txns = db.prepare(`SELECT p.*, ps.ticket_no, ps.registration FROM payments p
       LEFT JOIN parking_sessions ps ON ps.id = p.session_id WHERE p.shift_id = ? ORDER BY p.id`).all(id);
-    const exp = s.status === 'closed'
-      ? { cash: s.expected_cash, mpesa: s.expected_mpesa, card: s.expected_card }
-      : shiftExpected(id);
+    const m = shiftMetrics(s);
     const sessionsHandled = db.prepare(`SELECT COUNT(*) c FROM parking_sessions
       WHERE (entry_user_id = ? AND entry_time >= ? AND entry_time <= ?) OR (exit_user_id = ? AND exit_time >= ? AND exit_time <= ?)`)
       .get(s.user_id, s.opened_at, s.closed_at || L.nowIso(), s.user_id, s.opened_at, s.closed_at || L.nowIso()).c;
@@ -938,7 +960,12 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
       AND created_at >= ? AND created_at <= ? AND status IN ('applied','approved')`).get(s.user_id, s.opened_at, s.closed_at || L.nowIso());
     const comp = db.prepare(`SELECT COUNT(*) c FROM complimentary_authorizations WHERE recorded_by = ?
       AND created_at >= ? AND created_at <= ?`).get(s.user_id, s.opened_at, s.closed_at || L.nowIso()).c;
-    res.json({ data: { ...s, expected_live: exp, transactions: txns, sessions_handled: sessionsHandled, discounts, complimentary_count: comp } });
+    res.json({ data: {
+      ...s, expected_live: m.exp, transactions: txns, sessions_handled: sessionsHandled,
+      entries_count: m.entries_count, exits_count: m.exits_count,
+      refunds_cash: m.refunds_cash, expected_drawer_cash: m.expected_drawer_cash,
+      discounts, complimentary_count: comp
+    } });
   }));
 
   app.post('/api/shifts/:id/close', requireAuth, requirePerm('shifts.close'), L.ah(async (req, res) => {
@@ -1257,7 +1284,7 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
     res.json({ data: invoiceDetail(id) });
   }));
 
-  app.post('/api/invoices/:id/pay', requireAuth, requirePerm('billing.view'), requirePerm('payments.collect'), L.ah(async (req, res) => {
+  app.post('/api/invoices/:id/pay', requireAuth, requirePerm('billing.view'), requirePerm('payments.collect'), idempotent, L.ah(async (req, res) => {
     const id = Number(req.params.id);
     const inv = L.invoiceById(db, id);
     if (!inv) throw L.ApiError.notFound('Invoice');
@@ -1547,8 +1574,10 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
       return res.json({ ...ok, rows, totals, refunds_total: L.round2(refunds), transactions: txns });
     }
     if (name === 'shifts') {
+      const shArgs = [f, t];
+      const shUserClause = user_id ? (shArgs.push(Number(user_id)), 'AND s.user_id = ?') : '';
       const rows = db.prepare(`SELECT s.*, u.username FROM shifts s JOIN users u ON u.id = s.user_id
-        WHERE date(s.opened_at, 'localtime') BETWEEN ? AND ? ${user_id ? 'AND s.user_id = ' + Number(user_id) : ''} ORDER BY s.id DESC`).all(f, t);
+        WHERE date(s.opened_at, 'localtime') BETWEEN ? AND ? ${shUserClause} ORDER BY s.id DESC`).all(...shArgs);
       return res.json({ ...ok, rows });
     }
     if (name === 'variance') {
@@ -1594,12 +1623,46 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
       return res.json({ ...ok, snapshot: L.occSummary(db), entries_by_hour: hours, exits_by_hour: exits });
     }
     if (name === 'user-activity') {
+      const uaArgs = [f, t];
+      const uaUserClause = user_id ? (uaArgs.push(Number(user_id)), 'AND user_id = ?') : '';
       const rows = db.prepare(`SELECT username, role, action, COUNT(*) n, MAX(created_at) last_at FROM audit_logs
-        WHERE date(created_at, 'localtime') BETWEEN ? AND ? ${user_id ? 'AND user_id = ' + Number(user_id) : ''}
-        GROUP BY username, role, action ORDER BY n DESC LIMIT 500`).all(f, t);
+        WHERE date(created_at, 'localtime') BETWEEN ? AND ? ${uaUserClause}
+        GROUP BY username, role, action ORDER BY n DESC LIMIT 500`).all(...uaArgs);
       const logins = db.prepare(`SELECT * FROM audit_logs WHERE action IN ('login','login_failed','logout')
         AND date(created_at, 'localtime') BETWEEN ? AND ? ORDER BY id DESC LIMIT 500`).all(f, t);
       return res.json({ ...ok, rows, logins });
+    }
+    if (name === 'outstanding') {
+      if (!hasPerm(req, 'reports.financial') && !hasPerm(req, 'payments.view')) throw L.ApiError.forbidden('Financial permission required');
+      const activeRows = db.prepare(`SELECT s.id, s.ticket_no, s.registration, s.customer_name, s.entry_time, c.name AS category_name, sp.code AS space_code
+        FROM parking_sessions s JOIN parking_categories c ON c.id = s.category_id
+        LEFT JOIN parking_spaces sp ON sp.id = s.space_id WHERE s.status = 'active' ORDER BY s.entry_time ASC`).all();
+      const rows = [];
+      let totalDue = 0;
+      for (const s of activeRows) {
+        try {
+          const q = L.quoteSession(db, s.id);
+          if (q.due > 0) {
+            totalDue = L.round2(totalDue + q.due);
+            rows.push({ ...s, base: q.base, discount: q.discount, paid: q.paid, due: q.due, minutes: q.minutes });
+          }
+        } catch {}
+      }
+      const invoices = db.prepare(`SELECT id, invoice_no, customer_name, company, registration, issue_date, due_date, total, amount_paid, balance, status
+        FROM invoices WHERE status IN ('unpaid','partial') AND balance > 0.005 ORDER BY due_date ASC`).all();
+      const invoiceTotal = L.round2(invoices.reduce((a, r) => a + Number(r.balance || 0), 0));
+      return res.json({ ...ok, rows, total_due: totalDue, invoices, invoice_total: invoiceTotal });
+    }
+    if (name === 'attendant-performance') {
+      const rows = db.prepare(`SELECT u.id, u.username, u.full_name, r.name AS role_name,
+          (SELECT COUNT(*) FROM parking_sessions s WHERE s.entry_user_id = u.id AND date(s.entry_time, 'localtime') BETWEEN ? AND ? AND s.status != 'voided') AS entries,
+          (SELECT COUNT(*) FROM parking_sessions s WHERE s.exit_user_id = u.id AND date(s.exit_time, 'localtime') BETWEEN ? AND ? AND s.status = 'exited') AS exits,
+          (SELECT COALESCE(SUM(p.amount),0) FROM payments p WHERE p.received_by = u.id AND date(p.paid_at, 'localtime') BETWEEN ? AND ? AND p.verification_status IN ('verified','manual')) AS collected,
+          (SELECT COUNT(*) FROM shifts sh WHERE sh.user_id = u.id AND date(sh.opened_at, 'localtime') BETWEEN ? AND ?) AS shifts
+        FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE u.deleted_at IS NULL AND r.name IN ('Parking Attendant','Cashier','Supervisor')
+        ORDER BY collected DESC, entries DESC`).all(f, t, f, t, f, t, f, t);
+      return res.json({ ...ok, rows: rows.map(r => ({ ...r, collected: L.round2(r.collected) })) });
     }
     if (name === 'discounts') {
       const rows = db.prepare(`SELECT d.*, s.ticket_no, s.registration, u1.username AS applied_by_name, u2.username AS approved_by_name
@@ -1631,45 +1694,232 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
   app.get('/api/dashboard', requireAuth, requirePerm('dashboard.view'), (req, res) => {
     L.refreshExpiredSubs(db);
     const t = L.todayStr();
+    const yesterday = L.addDaysStr(t, -1);
+    const weekStart = L.addDaysStr(t, -6);
+    const monthStart = t.slice(0, 8) + '01';
+    const canSeeFinance = hasPerm(req, 'reports.financial') || hasPerm(req, 'payments.view');
     const occ = L.occSummary(db);
-    const rev = db.prepare(`SELECT method, COALESCE(SUM(amount),0) total FROM payments
-      WHERE date(paid_at, 'localtime') = ? AND verification_status IN ('verified','manual') GROUP BY method`).all(t);
-    const m = { cash: 0, mpesa: 0, card: 0 };
-    for (const r of rev) m[r.method] = L.round2(r.total);
+
+    const revByMethodOnDate = (dateSql, args) => {
+      const rows = db.prepare(`SELECT method, COALESCE(SUM(amount),0) total FROM payments
+        WHERE ${dateSql} AND verification_status IN ('verified','manual') GROUP BY method`).all(...args);
+      const out = { cash: 0, mpesa: 0, card: 0 };
+      for (const r of rows) out[r.method] = L.round2(r.total);
+      out.total = L.round2(out.cash + out.mpesa + out.card);
+      return out;
+    };
+
+    const m = canSeeFinance ? revByMethodOnDate("date(paid_at, 'localtime') = ?", [t]) : { cash: 0, mpesa: 0, card: 0, total: 0 };
+    const revYesterday = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') = ? AND verification_status IN ('verified','manual')`).get(yesterday).total || 0) : 0;
+    const revWeek = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(weekStart, t).total || 0) : 0;
+    const revMonth = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual')`).get(monthStart, t).total || 0) : 0;
+    const refundsToday = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM refunds
+      WHERE status = 'processed' AND date(decided_at, 'localtime') = ?`).get(t).total || 0) : 0;
+    const refundsMonth = canSeeFinance ? (db.prepare(`SELECT COALESCE(SUM(amount),0) total FROM refunds
+      WHERE status = 'processed' AND date(decided_at, 'localtime') BETWEEN ? AND ?`).get(monthStart, t).total || 0) : 0;
+
     const entered = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE date(entry_time, 'localtime') = ? AND status != 'voided'").get(t).c;
     const exited = db.prepare("SELECT COUNT(*) c FROM parking_sessions WHERE status = 'exited' AND date(exit_time, 'localtime') = ?").get(t).c;
-    const activeRows = db.prepare('SELECT id FROM parking_sessions WHERE status = ?').all('active');
-    let outstanding = 0, outstandingCount = 0;
+    const compToday = db.prepare("SELECT COUNT(*) c FROM complimentary_authorizations WHERE date(created_at, 'localtime') = ?").get(t).c;
+
+    const activeRows = db.prepare('SELECT id, entry_time FROM parking_sessions WHERE status = ?').all('active');
+    let outstanding = 0, outstandingCount = 0, longStayCount = 0;
+    const nowMs = Date.now();
     for (const r of activeRows) {
-      try { const q = L.quoteSession(db, r.id); if (q.due > 0) { outstanding += q.due; outstandingCount++; } } catch {}
+      if (nowMs - new Date(r.entry_time).getTime() >= 24 * 3600 * 1000) longStayCount++;
+      if (canSeeFinance) {
+        try { const q = L.quoteSession(db, r.id); if (q.due > 0) { outstanding += q.due; outstandingCount++; } } catch {}
+      }
     }
+
     const monthlyActive = db.prepare("SELECT COUNT(*) c FROM monthly_subscriptions WHERE status = 'active'").get().c;
     const monthlyExpired = db.prepare("SELECT COUNT(*) c FROM monthly_subscriptions WHERE status = 'expired'").get().c;
     const expiring = db.prepare(`SELECT s.*, p.name AS package_name FROM monthly_subscriptions s
       JOIN monthly_packages p ON p.id = s.package_id
       WHERE s.status = 'active' AND s.expiry_date BETWEEN ? AND ? ORDER BY s.expiry_date LIMIT 10`).all(t, L.addDaysStr(t, 7));
+
+    // Active attendants (users with currently open shifts)
+    const openShifts = db.prepare(`SELECT sh.id, sh.user_id, sh.station, sh.opened_at, u.username, u.full_name, r.name AS role_name
+      FROM shifts sh JOIN users u ON u.id = sh.user_id JOIN roles r ON r.id = u.role_id
+      WHERE sh.status = 'open' ORDER BY sh.opened_at ASC`).all();
+    const unclosedLongShifts = openShifts.filter(sh => (nowMs - new Date(sh.opened_at).getTime()) >= 12 * 3600 * 1000);
+
     const shifts = db.prepare(`SELECT * FROM shifts WHERE status = 'closed' AND date(closed_at, 'localtime') = ?`).all(t);
     let variance = 0;
     for (const sh of shifts) variance += (Number(sh.actual_cash) - Number(sh.expected_cash)) + (Number(sh.actual_mpesa) - Number(sh.expected_mpesa)) + (Number(sh.actual_card) - Number(sh.expected_card));
-    const series = db.prepare(`SELECT date(paid_at, 'localtime') d, COALESCE(SUM(amount),0) total FROM payments
+
+    // Revenue series (daily 14d, weekly 8w, monthly 6m)
+    const series = canSeeFinance ? db.prepare(`SELECT date(paid_at, 'localtime') d, COALESCE(SUM(amount),0) total FROM payments
       WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d ORDER BY d`)
-      .all(L.addDaysStr(t, -6), t);
+      .all(weekStart, t) : [];
+    const daily14Rows = canSeeFinance ? db.prepare(`SELECT date(paid_at, 'localtime') d, method, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY d, method ORDER BY d`)
+      .all(L.addDaysStr(t, -13), t) : [];
+    const dailyMap = {};
+    for (let i = 13; i >= 0; i--) {
+      const ds = L.addDaysStr(t, -i);
+      dailyMap[ds] = { d: ds, cash: 0, mpesa: 0, card: 0, total: 0 };
+    }
+    for (const r of daily14Rows) {
+      if (dailyMap[r.d]) {
+        dailyMap[r.d][r.method] = L.round2(r.total);
+        dailyMap[r.d].total = L.round2(dailyMap[r.d].cash + dailyMap[r.d].mpesa + dailyMap[r.d].card);
+      }
+    }
+    const weeklyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-W%W', paid_at, 'localtime') w, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') BETWEEN ? AND ? AND verification_status IN ('verified','manual') GROUP BY w ORDER BY w`)
+      .all(L.addDaysStr(t, -55), t) : [];
+    const monthlyRows = canSeeFinance ? db.prepare(`SELECT strftime('%Y-%m', paid_at, 'localtime') ym, COALESCE(SUM(amount),0) total FROM payments
+      WHERE date(paid_at, 'localtime') >= ? AND verification_status IN ('verified','manual') GROUP BY ym ORDER BY ym`)
+      .all(L.addDaysStr(t, -180)) : [];
+
     const trafficSeries = db.prepare(`SELECT date(entry_time, 'localtime') d, COUNT(*) entries FROM parking_sessions
-      WHERE date(entry_time, 'localtime') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(L.addDaysStr(t, -6), t);
+      WHERE date(entry_time, 'localtime') BETWEEN ? AND ? AND status != 'voided' GROUP BY d ORDER BY d`).all(weekStart, t);
     const avgDur = db.prepare(`SELECT COALESCE(AVG((julianday(exit_time) - julianday(entry_time)) * 24 * 60), 0) m
       FROM parking_sessions WHERE status = 'exited' AND date(exit_time, 'localtime') = ?`).get(t).m;
-    const recent = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8').all();
+    const recent = hasPerm(req, 'audit.view') ? db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8').all() : [];
     const shift = L.getOpenShift(db, req.user.id);
+
+    // Structured operational alerts (actionable links to real routes).
+    const failedMpesa = db.prepare(`SELECT COUNT(*) c FROM payment_transactions
+      WHERE status = 'failed' AND date(created_at, 'localtime') >= ?`).get(L.addDaysStr(t, -7)).c;
+    const pendingMpesa = db.prepare(`SELECT COUNT(*) c FROM payment_transactions WHERE status = 'pending'`).get().c;
+    const lastBackup = (() => {
+      try { return db.prepare('SELECT id, filename, status, created_at FROM backup_logs ORDER BY id DESC LIMIT 1').get() || null; }
+      catch { return null; }
+    })();
+    const alerts = [];
+    if (occ.available === 0) {
+      alerts.push({ id: 'lot-full', severity: 'critical', category: 'capacity', title: 'Parking lot FULL', message: 'All usable bays are occupied. New entries require supervisor override.', link: '/live' });
+    } else if (occ.occupancy_pct >= 90) {
+      alerts.push({ id: 'lot-high', severity: 'warning', category: 'capacity', title: `High occupancy (${occ.occupancy_pct}%)`, message: `Only ${occ.available} bay(s) remaining out of ${occ.usable_capacity} usable spaces.`, link: '/live' });
+    }
+    if (canSeeFinance && outstanding > 0) {
+      alerts.push({ id: 'unpaid', severity: 'warning', category: 'finance', title: 'Unpaid active parking tickets', message: `${outstandingCount} active vehicle(s) with outstanding balance totaling ${outstanding.toFixed(2)}.`, link: '/exit' });
+    }
+    if (longStayCount > 0) {
+      alerts.push({ id: 'long-stay', severity: 'warning', category: 'operations', title: 'Long-stay vehicles (24h+)', message: `${longStayCount} active vehicle(s) have been parked for 24 hours or longer.`, link: '/parking' });
+    }
+    if (failedMpesa > 0) {
+      alerts.push({ id: 'mpesa-failed', severity: 'critical', category: 'payments', title: 'Failed M-Pesa transactions', message: `${failedMpesa} failed M-Pesa transaction(s) in the last 7 days.`, link: '/payments' });
+    }
+    if (pendingMpesa > 0) {
+      alerts.push({ id: 'mpesa-pending', severity: 'warning', category: 'payments', title: 'Pending M-Pesa confirmations', message: `${pendingMpesa} M-Pesa STK transaction(s) awaiting confirmation.`, link: '/payments' });
+    }
+    if (unclosedLongShifts.length > 0) {
+      alerts.push({ id: 'unclosed-shifts', severity: 'warning', category: 'shifts', title: 'Unclosed shifts (12h+)', message: `${unclosedLongShifts.length} shift(s) have been open for more than 12 hours.`, link: '/shifts' });
+    }
+    if (!shift && hasPerm(req, 'shifts.open')) {
+      alerts.push({ id: 'no-my-shift', severity: 'info', category: 'shifts', title: 'No open shift', message: 'Open a shift before collecting parking payments.', link: '/shifts' });
+    }
+    if (canSeeFinance && variance !== 0) {
+      alerts.push({ id: 'cash-variance', severity: 'critical', category: 'reconciliation', title: 'Cash/shift discrepancy today', message: `Closed shifts today show a net variance of ${variance.toFixed(2)}.`, link: '/reconciliation' });
+    }
+    if (monthlyExpired > 0 && hasPerm(req, 'monthly.view')) {
+      alerts.push({ id: 'monthly-expired', severity: 'info', category: 'customers', title: 'Expired monthly subscriptions', message: `${monthlyExpired} monthly parking subscription(s) have expired.`, link: '/monthly' });
+    }
+    if (expiring.length > 0 && hasPerm(req, 'monthly.view')) {
+      alerts.push({ id: 'monthly-expiring', severity: 'warning', category: 'customers', title: 'Subscriptions expiring soon', message: `${expiring.length} monthly subscription(s) expire within 7 days.`, link: '/monthly' });
+    }
+    if (hasPerm(req, 'settings.manage')) {
+      if (lastBackup && lastBackup.status === 'failed') {
+        alerts.push({ id: 'backup-failed', severity: 'critical', category: 'system', title: 'Database backup failed', message: `Latest backup (${lastBackup.filename}) failed integrity verification.`, link: '/backups' });
+      } else if (!lastBackup) {
+        alerts.push({ id: 'backup-missing', severity: 'warning', category: 'system', title: 'No verified backup recorded', message: 'Run a consistent SQLite backup from Backup Management.', link: '/backups' });
+      }
+    }
+
     res.json({
-      occupancy: occ, revenue_today: { ...m, total: L.round2(m.cash + m.mpesa + m.card) },
-      entered_today: entered, exited_today: exited,
+      occupancy: occ,
+      financial_restricted: !canSeeFinance,
+      revenue_today: canSeeFinance ? m : null,
+      revenue: canSeeFinance ? {
+        today: m.total,
+        yesterday: L.round2(revYesterday),
+        week: L.round2(revWeek),
+        month: L.round2(revMonth),
+        cash: m.cash,
+        mpesa: m.mpesa,
+        card: m.card,
+        refunds_today: L.round2(refundsToday),
+        refunds_month: L.round2(refundsMonth),
+        net_today: L.round2(m.total - refundsToday),
+        complimentary_today: compToday,
+        outstanding: L.round2(outstanding),
+        outstanding_count: outstandingCount
+      } : null,
+      entered_today: entered,
+      exited_today: exited,
+      complimentary_today: compToday,
+      long_stay_count: longStayCount,
+      active_attendants: openShifts.length,
+      open_shifts: openShifts,
       avg_duration_minutes: Math.round(Number(avgDur) || 0),
-      outstanding: { amount: L.round2(outstanding), count: outstandingCount },
+      outstanding: canSeeFinance ? { amount: L.round2(outstanding), count: outstandingCount } : { amount: 0, count: 0, restricted: true },
       monthly: { active: monthlyActive, expired: monthlyExpired, expiring: expiring.map(s => ({ ...s, days_remaining: L.diffDaysStr(t, s.expiry_date) })) },
-      variance_today: L.round2(variance), revenue_series: series, traffic_series: trafficSeries,
-      recent_activity: recent, my_shift: shift, settings: L.getSettings(db)
+      variance_today: canSeeFinance ? L.round2(variance) : null,
+      revenue_series: series,
+      revenue_series_daily: Object.values(dailyMap),
+      revenue_series_weekly: weeklyRows.map(r => ({ label: r.w, total: L.round2(r.total) })),
+      revenue_series_monthly: monthlyRows.map(r => ({ label: r.ym, total: L.round2(r.total) })),
+      traffic_series: trafficSeries,
+      recent_activity: recent,
+      alerts,
+      last_backup: hasPerm(req, 'settings.manage') ? lastBackup : undefined,
+      my_shift: shift,
+      settings: L.getSettings(db)
     });
-    L.audit(db, req, 'dashboard_view', 'dashboard', '', '', '');
+  });
+
+  // Live vehicle activity feed for the Operations Command Centre.
+  app.get('/api/dashboard/activity', requireAuth, requirePerm('sessions.view'), (req, res) => {
+    const { page, pageSize, limit, offset } = L.paginate(req, 15, 100);
+    const { q, status, date } = req.query;
+    const conds = [], args = [];
+    if (status && ['active', 'exited', 'voided'].includes(String(status))) {
+      conds.push('s.status = ?');
+      args.push(String(status));
+    }
+    if (date) {
+      L.validDateStr(date);
+      conds.push("date(s.entry_time, 'localtime') = ?");
+      args.push(String(date));
+    }
+    if (q) {
+      const like = `%${String(q).trim()}%`;
+      conds.push('(s.ticket_no LIKE ? OR s.registration LIKE ? OR s.customer_name LIKE ?)');
+      args.push(like, like, like);
+    }
+    const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
+    const total = db.prepare(`SELECT COUNT(*) c FROM parking_sessions s ${where}`).get(...args).c;
+    const rows = db.prepare(`SELECT s.id, s.ticket_no, s.registration, s.customer_name, s.entry_time, s.exit_time,
+        s.status, s.payment_status, s.base_amount, s.discount_amount, s.amount_paid,
+        c.name AS category_name, c.code AS category_code, c.kind AS category_kind,
+        sp.code AS space_code, u.full_name AS attendant_name, u.username AS attendant_username
+      FROM parking_sessions s
+      JOIN parking_categories c ON c.id = s.category_id
+      LEFT JOIN parking_spaces sp ON sp.id = s.space_id
+      LEFT JOIN users u ON u.id = s.entry_user_id
+      ${where} ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.entry_time DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
+    const nowMs = Date.now();
+    const enriched = rows.map(r => {
+      const endMs = r.exit_time ? new Date(r.exit_time).getTime() : nowMs;
+      const duration_minutes = Math.max(0, Math.floor((endMs - new Date(r.entry_time).getTime()) / 60000));
+      let expected_fee = r.base_amount;
+      let due = Math.max(0, L.round2(Number(r.base_amount || 0) - Number(r.discount_amount || 0) - Number(r.amount_paid || 0)));
+      if (r.status === 'active') {
+        try {
+          const qObj = L.quoteSession(db, r.id);
+          expected_fee = qObj.base;
+          due = qObj.due;
+        } catch {}
+      }
+      return { ...r, duration_minutes, expected_fee, due, actual_fee: L.round2(r.amount_paid || 0) };
+    });
+    res.json(L.pageResult(enriched, total, page, pageSize));
   });
 
   // ================= GLOBAL SEARCH =================
@@ -1714,7 +1964,15 @@ parking_sessions s ON s.id = ca.session_id LEFT JOIN users u ON u.id = ca.record
   app.post('/api/notifications/:id/read', requireAuth, L.ah(async (req, res) => {
     const id = req.params.id;
     if (String(id).startsWith('exp-')) return res.json({ ok: true });
-    db.prepare('UPDATE notifications SET read_at = ? WHERE id = ?').run(L.nowIso(), Number(id));
+    const role = req.user.role_name;
+    // Enforce ownership/audience scoping to prevent IDOR across users/roles.
+    const r = db.prepare(`UPDATE notifications SET read_at = ?
+      WHERE id = ? AND (audience_role = '' OR audience_role IS NULL OR audience_role = ?) AND (user_id IS NULL OR user_id = ?)`)
+      .run(L.nowIso(), Number(id), role, req.user.id);
+    if (r.changes === 0) {
+      const exists = db.prepare('SELECT id FROM notifications WHERE id = ?').get(Number(id));
+      if (exists) throw L.ApiError.forbidden('Notification does not belong to your account');
+    }
     res.json({ ok: true });
   }));
 
