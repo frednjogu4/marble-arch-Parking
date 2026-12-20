@@ -66,7 +66,7 @@ export default function Shifts() {
       toast(r.variance !== 0 ? `Shift closed with variance ${fmtMoney(r.variance, cur)}` : 'Shift closed - no variance', r.variance !== 0 ? 'warn' : 'ok');
       setShowClose(false);
       loadMine(); loadList();
-    } catch (err: any) { toast(errMsg(e), 'err'); }
+    } catch (err: any) { toast(errMsg(err), 'err'); }
   };
 
   const openDetail = async (id: number) => {
@@ -101,8 +101,11 @@ export default function Shifts() {
             <table className="kv"><tbody>
               <tr><td>Shift</td><td><b>#{mine.id}</b> · {mine.station} · opened {fmtDT(mine.opened_at)}</td></tr>
               <tr><td>Opening float</td><td>{fmtMoney(mine.opening_cash, cur)}</td></tr>
+              <tr><td>Entries / Exits</td><td>{mine.entries_count ?? 0} entries · {mine.exits_count ?? 0} exits</td></tr>
               <tr><td>Transactions</td><td>{mine.transaction_count}</td></tr>
+              <tr><td>Refunds (Cash)</td><td>{fmtMoney(mine.refunds_cash || 0, cur)}</td></tr>
               <tr><td>Expected so far</td><td>Cash {fmtMoney(mine.expected_live.cash, cur)} · M-Pesa {fmtMoney(mine.expected_live.mpesa, cur)} · Card {fmtMoney(mine.expected_live.card, cur)}</td></tr>
+              <tr><td>Expected drawer cash</td><td><b>{fmtMoney(mine.expected_drawer_cash ?? (Number(mine.opening_cash || 0) + Number(mine.expected_live.cash || 0)), cur)}</b></td></tr>
             </tbody></table>
             {has('shifts.close') && <button className="btn btn-primary" onClick={openClose}>■ Close shift</button>}
           </div>

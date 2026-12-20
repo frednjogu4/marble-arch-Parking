@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ApiError, get, post, fmtDT, errMsg } from '../api';
+import { ApiError, get, post, fmtDT, errMsg, listOutbox, onOutboxChange, syncOutbox, removeOutbox, type OutboxItem } from '../api';
 import { useToast, Badge, Empty, CenterSpin } from '../ui';
 
 export default function Notifications() {
@@ -8,6 +8,7 @@ export default function Notifications() {
   const [n, setN] = useState<any>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [outbox, setOutbox] = useState<OutboxItem[]>(() => listOutbox());
 
   const load = async () => {
     setLoading(true);
@@ -22,7 +23,18 @@ export default function Notifications() {
       setLoading(false);
     }
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+    return onOutboxChange(() => setOutbox(listOutbox()));
+  }, []);
+
+  const retrySync = async () => {
+    const r = await syncOutbox();
+    if (r.synced) toast(`Synced ${r.synced} record(s)`, 'ok');
+    if (r.pausedAuth) toast('Sync paused — please sign in again.', 'warn');
+    if (r.conflicts.length) toast(`${r.conflicts.length} conflict(s) require review`, 'err');
+    if (r.failed.length) toast(`${r.failed.length} item(s) failed`, 'err');
+  };
 
   const mark = async (id: any) => {
     try {
@@ -55,6 +67,29 @@ export default function Notifications() {
         <h2>Notifications ({n.unread} unread)</h2>
         <button className="btn btn-sm" onClick={markAll}>Mark all read</button>
       </div>
+      {outbox.length > 0 && (
+        <div className="card">
+          <div className="page-head" style={{ marginBottom: 10 }}>
+            <h3>Offline Sync Outbox ({outbox.length})</h3>
+            <button className="btn btn-primary btn-sm" onClick={retrySync}>Retry sync</button>
+          </div>
+          <p className="muted">These records are stored locally in your browser and have NOT yet been confirmed by the server.</p>
+          <table className="table table-sm">
+            <thead><tr><th>Action</th><th>Status</th><th>Attempts</th><th>Detail</th><th></th></tr></thead>
+            <tbody>
+              {outbox.map(it => (
+                <tr key={it.id}>
+                  <td><b>{it.label}</b><div className="muted">{it.method} {it.path}</div></td>
+                  <td><Badge tone={it.status === 'failed' || it.status === 'conflict' ? 'err' : 'warn'}>{it.status}</Badge></td>
+                  <td>{it.attempts}</td>
+                  <td className="muted">{it.error || 'Waiting to sync'}</td>
+                  <td><button className="btn btn-sm btn-danger" onClick={() => removeOutbox(it.id)}>Discard</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {n.alerts?.length > 0 && (
         <div className="card">
           <h3>⚠️ Subscription alerts</h3>

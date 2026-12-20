@@ -26,6 +26,7 @@ import Access from './pages/Access';
 import Validations from './pages/Validations';
 import Rates from './pages/Rates';
 import DailyReport from './pages/DailyReport';
+import Backups from './pages/Backups';
 
 const P = ({ any, el }: { any: string[]; el: JSX.Element }) => <RequirePerm any={any}>{el}</RequirePerm>;
 
@@ -58,6 +59,7 @@ export default function App() {
               <Route path="/users" element={<P any={['users.view']} el={<Users />} />} />
               <Route path="/audit" element={<P any={['audit.view']} el={<Audit />} />} />
               <Route path="/settings" element={<P any={['settings.view']} el={<Settings />} />} />
+              <Route path="/backups" element={<P any={['settings.manage']} el={<Backups />} />} />
               <Route path="/notifications" element={<Notifications />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
