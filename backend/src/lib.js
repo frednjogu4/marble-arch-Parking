@@ -211,8 +211,11 @@ function occSummary(db) {
   const comp = db.prepare(`SELECT COUNT(*) c FROM parking_sessions s JOIN parking_categories c ON c.id = s.category_id
     WHERE s.status='active' AND c.kind='complimentary'`).get().c;
   const monthly = db.prepare(`SELECT COUNT(*) c FROM parking_sessions WHERE status='active' AND monthly_subscription_id IS NOT NULL`).get().c;
+  const usable_capacity = Math.max(0, total - m.out_of_service);
+  const occupancy_pct = usable_capacity > 0 ? Math.round((m.occupied / usable_capacity) * 1000) / 10 : 0;
   return {
-    total, occupied: m.occupied, available: m.available, reserved: m.reserved, out_of_service: m.out_of_service,
+    total, usable_capacity, occupancy_pct,
+    occupied: m.occupied, available: m.available, reserved: m.reserved, out_of_service: m.out_of_service,
     paid, complimentary: comp, monthly, active_sessions: paid + comp + monthly
   };
 }

@@ -117,7 +117,8 @@ async function initiateStkPush({ phone, amount }) {
     host: darajaHost(c.env),
     path: '/mpesa/stkpush/v1/processrequest',
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: payload
   });
   if (status !== 200 || body.ResponseCode !== '0') {
     const err = new Error(body.ResponseDescription || body.errorMessage || 'STK push failed');

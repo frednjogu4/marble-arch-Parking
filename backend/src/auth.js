@@ -1,8 +1,14 @@
 // Authentication, RBAC permission matrix (single source of truth).
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 
 const JWT_EXPIRES = '8h';
+const JWT_EXPIRES_MS = 8 * 60 * 60 * 1000;
+const SESSION_COOKIE = 'ma_session';
+const CSRF_COOKIE = 'ma_csrf';
+// Pre-computed bcrypt hash for constant-time login failure when username does not exist.
+const DUMMY_BCRYPT_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
 const PERMISSIONS = [
   ['dashboard.view', 'View dashboard'],
@@ -171,15 +177,67 @@ function secretForTokens() {
 
 function signToken(user) {
   const secret = secretForTokens();
+  const jti = crypto.randomUUID();
+  const ver = Number(user.token_version || 1);
   return jwt.sign(
-    { sub: user.id, username: user.username, role: user.role_name },
+    { sub: user.id, username: user.username, role: user.role_name, jti, ver },
     secret,
-    { expiresIn: JWT_EXPIRES }
+    { expiresIn: JWT_EXPIRES, algorithm: 'HS256' }
   );
 }
 
 function verifyToken(token) {
-  return jwt.verify(token, secretForTokens());
+  return jwt.verify(token, secretForTokens(), { algorithms: ['HS256'] });
+}
+
+function generateCsrfToken() {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  if (ba.length !== bb.length || ba.length === 0) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const part of String(cookieHeader).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+  }
+  return out;
+}
+
+function shouldUseSecureCookie(req) {
+  if (process.env.COOKIE_SECURE === 'false') return false;
+  if (process.env.COOKIE_SECURE === 'true') return true;
+  if (req && req.secure) return true;
+  const proto = req && req.headers ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() : '';
+  if (proto === 'https') return true;
+  return process.env.NODE_ENV === 'production';
+}
+
+function setAuthCookies(req, res, token) {
+  const secure = shouldUseSecureCookie(req);
+  const csrf = generateCsrfToken();
+  const maxAge = Math.floor(JWT_EXPIRES_MS / 1000);
+  const common = `Path=/; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+  res.append('Set-Cookie', `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; ${common}`);
+  res.append('Set-Cookie', `${CSRF_COOKIE}=${encodeURIComponent(csrf)}; ${common}`);
+  return csrf;
+}
+
+function clearAuthCookies(req, res) {
+  const secure = shouldUseSecureCookie(req);
+  const common = `Path=/; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
+  res.append('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; ${common}`);
+  res.append('Set-Cookie', `${CSRF_COOKIE}=; ${common}`);
 }
 
 async function hashPassword(plain) {
@@ -192,7 +250,9 @@ async function checkPassword(plain, hash) {
 
 module.exports = {
   PERMISSIONS, ROLE_PERMS, ALL,
+  JWT_EXPIRES_MS, SESSION_COOKIE, CSRF_COOKIE, DUMMY_BCRYPT_HASH,
   roleHasPermission, expandPermissions,
   signToken, verifyToken, hashPassword, checkPassword,
+  generateCsrfToken, timingSafeEqualStr, parseCookies, setAuthCookies, clearAuthCookies,
   isAcceptableProductionSecret, productionEnvProblems, validateProductionEnv
 };
