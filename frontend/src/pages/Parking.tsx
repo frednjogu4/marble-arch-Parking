@@ -119,7 +119,12 @@ export default function Parking() {
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState('active');
+  const [tab, setTab] = useState(() => params.get('tab') === 'history' ? 'history' : 'active');
+  useEffect(() => {
+    const t = params.get('tab');
+    if (t === 'history') { setTab('history'); loadHist(); }
+    else if (t === 'active') setTab('active');
+  }, [params]);
   const [active, setActive] = useState<Page<Session> | null>(null);
   const [hist, setHist] = useState<Page<Session> | null>(null);
   const [q, setQ] = useState('');

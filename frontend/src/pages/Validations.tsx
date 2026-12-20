@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { get, post, fmtMoney, fmtDT, errMsg } from '../api';
 import { useAuth } from '../auth';
 import { useToast, Field, Badge, Empty, Pagination, CenterSpin, statusTone } from '../ui';
@@ -12,9 +13,15 @@ export default function Validations() {
   const cur = settings?.currency || 'KES';
   const canManage = has('validations.manage');
   const [list, setList] = useState<Page<any> | null>(null);
+  const [params] = useSearchParams();
+  const vType = params.get('type') || '';
+  const typeLabel = vType === 'restaurant' ? 'Restaurant' : vType === 'conference' ? 'Conference' : vType === 'guest' ? 'Hotel Guest' : 'Hotel';
   const [status, setStatus] = useState('');
   const [q, setQ] = useState('');
-  const [form, setForm] = useState({ max_amount: '', valid_days: '1', notes: '' });
+  const [form, setForm] = useState({ max_amount: '', valid_days: '1', notes: vType ? `${typeLabel} validation` : '' });
+  useEffect(() => {
+    if (vType) setForm(f => ({ ...f, notes: `${typeLabel} validation` }));
+  }, [vType, typeLabel]);
   const [busy, setBusy] = useState(false);
   const [lastCode, setLastCode] = useState<any>(null);
 
@@ -50,7 +57,7 @@ export default function Validations() {
 
   return (
     <div>
-      <div className="page-head"><h2>Hotel Validation Codes</h2></div>
+      <div className="page-head"><h2>{typeLabel} Validation Codes</h2></div>
       <div className="grid-2">
         <div className="card">
           <h3>Issue a code</h3>
