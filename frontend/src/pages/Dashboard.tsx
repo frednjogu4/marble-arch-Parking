@@ -1,37 +1,194 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { get, fmtMoney, fmtD, fmtDT, fmtDur, todayStr, errMsg, listOutbox, onOutboxChange } from '../api';
+import { get, fmtMoney, fmtD, todayStr, errMsg, listOutbox, onOutboxChange, BUSINESS_TIMEZONE } from '../api';
 import { useAuth } from '../auth';
-import { Badge, CenterSpin, Empty, Pagination, statusTone, BarChart, PieChart } from '../ui';
+import { CenterSpin } from '../ui';
 import { Icon } from '../components/Icons';
 import { useSettings } from '../components/Layout';
 
+function MiniSparkline({ values, stroke = 'rgba(255,255,255,0.75)' }: { values: number[]; stroke?: string }) {
+  const pts = values.length >= 2 ? values : [0, 0];
+  const max = Math.max(1, ...pts);
+  const w = 88, h = 24;
+  const coords = pts.map((v, i) => {
+    const x = (i / (pts.length - 1)) * w;
+    const y = h - 3 - (Math.max(0, v) / max) * (h - 6);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="kpi-spark" aria-hidden="true">
+      <polyline fill="none" stroke={stroke} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" points={coords} />
+    </svg>
+  );
+}
+
+function RevenueAreaChart({ points, cur }: { points: { label: string; rawDate: string; value: number }[]; cur: string }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const W = 540, H = 190, PL = 48, PR = 16, PT = 22, PB = 28;
+  const plotW = W - PL - PR;
+  const plotH = H - PT - PB;
+  const maxVal = Math.max(100, ...points.map(p => p.value));
+  const niceMax = Math.ceil(maxVal / Math.pow(10, Math.floor(Math.log10(maxVal)))) * Math.pow(10, Math.floor(Math.log10(maxVal)));
+  const stepX = points.length > 1 ? plotW / (points.length - 1) : plotW;
+
+  const coords = points.map((p, i) => ({
+    ...p,
+    x: PL + i * stepX,
+    y: PT + plotH - (p.value / niceMax) * plotH
+  }));
+
+  const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+  const areaPath = coords.length
+    ? `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${(PT + plotH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(PT + plotH).toFixed(1)} Z`
+    : '';
+
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+    y: PT + plotH - f * plotH,
+    label: niceMax * f >= 1000 ? `${Math.round((niceMax * f) / 1000)}K` : String(Math.round(niceMax * f))
+  }));
+
+  const activePt = hoverIdx != null && coords[hoverIdx] ? coords[hoverIdx] : coords[coords.length - 1];
+  const labelEvery = points.length > 40 ? 15 : points.length > 12 ? 5 : 1;
+
+  return (
+    <div className="rev-area-wrap">
+      <svg viewBox={`0 0 ${W} ${H}`} className="rev-area-svg" role="img" aria-label="Revenue trend chart">
+        <defs>
+          <linearGradient id="maGoldArea" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#C9A44C" stopOpacity="0.42" />
+            <stop offset="100%" stopColor="#C9A44C" stopOpacity="0.03" />
+          </linearGradient>
+        </defs>
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={PL} y1={t.y} x2={W - PR} y2={t.y} stroke="#E8ECF2" strokeDasharray={i === 0 ? '' : '3 3'} />
+            <text x={PL - 8} y={t.y + 4} textAnchor="end" fontSize="10" fill="#64748B" fontWeight="600">{t.label}</text>
+          </g>
+        ))}
+        {areaPath && <path d={areaPath} fill="url(#maGoldArea)" />}
+        {linePath && <path d={linePath} fill="none" stroke="#C9A44C" strokeWidth="2.6" strokeLinejoin="round" strokeLinecap="round" />}
+        {coords.map((c, i) => {
+          const showDot = points.length <= 14 || i === hoverIdx || i === coords.length - 1;
+          return (
+            <g key={c.rawDate} onMouseEnter={() => setHoverIdx(i)} onMouseLeave={() => setHoverIdx(null)} style={{ cursor: 'pointer' }}>
+              <rect x={c.x - Math.max(4, stepX / 2)} y={PT} width={Math.max(8, stepX)} height={plotH} fill="transparent" />
+              {showDot && (
+                <circle
+                  cx={c.x} cy={c.y} r={i === hoverIdx ? 5.5 : 4}
+                  fill="#FFFFFF" stroke="#C9A44C" strokeWidth="2.5"
+                />
+              )}
+              {(i % labelEvery === 0 || i === coords.length - 1) && (
+                <text x={c.x} y={H - 8} textAnchor="middle" fontSize="10" fill="#64748B" fontWeight="600">
+                  {c.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {activePt && (
+        <div className="rev-callout">
+          <b>{fmtMoney(activePt.value, cur)}</b>
+          <span>{fmtD(activePt.rawDate)}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PaymentDonut({ cash, mpesa, card, total, cur }: { cash: number; mpesa: number; card: number; total: number; cur: string }) {
+  const safeTotal = total > 0 ? total : 1;
+  const segments = [
+    { label: 'M-Pesa', value: mpesa, color: '#203D65', pct: total > 0 ? (mpesa / safeTotal) * 100 : 0 },
+    { label: 'Cash', value: cash, color: '#C9A44C', pct: total > 0 ? (cash / safeTotal) * 100 : 0 },
+    { label: 'Card', value: card, color: '#101D35', pct: total > 0 ? (card / safeTotal) * 100 : 0 }
+  ];
+  const R = 48, C = 2 * Math.PI * R;
+  let offset = 0;
+
+  return (
+    <div className="pm-body">
+      <div className="pm-ring-wrap">
+        <svg viewBox="0 0 124 124" className="pm-ring" role="img" aria-label="Payment method breakdown">
+          <circle cx="62" cy="62" r={R} fill="none" stroke="#E8ECF2" strokeWidth="18" />
+          {total > 0 && segments.map(s => {
+            const len = (s.value / safeTotal) * C;
+            const dash = `${len} ${C - len}`;
+            const curOffset = offset;
+            offset += len;
+            if (len <= 0) return null;
+            return (
+              <circle
+                key={s.label} cx="62" cy="62" r={R} fill="none" stroke={s.color} strokeWidth="18"
+                strokeDasharray={dash} strokeDashoffset={-curOffset} transform="rotate(-90 62 62)"
+              />
+            );
+          })}
+        </svg>
+        <div className="pm-center">
+          <small>{cur}</small>
+          <b>{total >= 1000 ? `${(total / 1000).toFixed(total % 1000 === 0 ? 0 : 1)}K` : Math.round(total).toLocaleString('en-KE')}</b>
+          <span>Today</span>
+        </div>
+      </div>
+      <div className="pm-legend">
+        {segments.map(s => (
+          <div key={s.label} className="pm-leg-row">
+            <span className="pm-dot" style={{ background: s.color }} />
+            <div>
+              <div className="pm-leg-lbl">{s.label}</div>
+              <div className="pm-leg-pct">{s.pct.toFixed(1)}%</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function NairobiSkylineSvg() {
+  return (
+    <svg viewBox="0 0 360 110" className="hero-skyline" fill="none" aria-hidden="true">
+      <path
+        d="M0 95 L0 70 L18 70 L18 55 L34 55 L34 78 L48 78 L48 36 L68 36 L68 20 L74 10 L80 20 L80 36 L94 36 L94 82 L110 82 L110 46 L132 46 L132 72 L150 72 L150 28 L168 28 L168 18 L178 18 L178 28 L188 28 L188 64 L212 64 L212 42 L232 42 L232 78 L254 78 L254 32 L276 32 L276 74 L296 74 L296 50 L318 50 L318 82 L340 82 L340 62 L360 62 L360 95"
+        stroke="rgba(227, 196, 108, 0.55)" strokeWidth="1.4"
+      />
+      <path d="M0 96 Q 130 62, 240 94 T 360 72" stroke="#C9A44C" strokeWidth="2.4" fill="none" opacity="0.85" />
+    </svg>
+  );
+}
+
+function fmtShortTime(iso: string | null | undefined) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '-';
+  return d.toLocaleTimeString('en-GB', { timeZone: BUSINESS_TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
 export default function Dashboard() {
   const [d, setD] = useState<any>(null);
+  const [recent, setRecent] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [revTab, setRevTab] = useState<'daily7' | 'daily30' | 'weekly' | 'monthly'>('daily7');
+  const [revRange, setRevRange] = useState<'7' | '30' | '90'>('7');
   const [bizDate, setBizDate] = useState(() => todayStr());
   const [outboxCount, setOutboxCount] = useState(() => listOutbox().length);
-  const [outboxFailed, setOutboxFailed] = useState(() => listOutbox().filter(i => i.status === 'failed' || i.status === 'conflict').length);
-
-  // Live vehicle activity table state
-  const [activity, setActivity] = useState<any>(null);
-  const [actQ, setActQ] = useState('');
-  const [actStatus, setActStatus] = useState('active');
-  const [actDate, setActDate] = useState('');
-  const [actPage, setActPage] = useState(1);
-  const [actLoading, setActLoading] = useState(false);
+  const [outboxIssues, setOutboxIssues] = useState(() => listOutbox().filter(i => i.status === 'failed' || i.status === 'conflict').length);
 
   const { has } = useAuth();
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
 
-  const load = async (dateOverride?: string) => {
-    const dt = dateOverride ?? bizDate;
+  const load = async (dt = bizDate) => {
     setError('');
     try {
-      setD(await get(`/api/dashboard?date=${encodeURIComponent(dt)}`));
+      const [dash, act] = await Promise.all([
+        get(`/api/dashboard?date=${encodeURIComponent(dt)}`),
+        has('sessions.view') ? get('/api/dashboard/activity?page=1&pageSize=5').catch(() => ({ data: [] })) : Promise.resolve({ data: [] })
+      ]);
+      setD(dash);
+      setRecent(act.data || []);
     } catch (e: any) {
       setError(errMsg(e));
     } finally {
@@ -39,53 +196,24 @@ export default function Dashboard() {
     }
   };
 
-  const loadActivity = async (page = actPage) => {
-    if (!has('sessions.view')) return;
-    setActLoading(true);
-    try {
-      const qs = new URLSearchParams({
-        page: String(page),
-        pageSize: '10',
-        ...(actStatus ? { status: actStatus } : {}),
-        ...(actDate ? { date: actDate } : {}),
-        ...(actQ.trim() ? { q: actQ.trim() } : {})
-      });
-      setActivity(await get('/api/dashboard/activity?' + qs.toString()));
-      setActPage(page);
-    } catch {
-      setActivity(null);
-    } finally {
-      setActLoading(false);
-    }
-  };
-
   useEffect(() => {
-    load();
-    loadActivity(1);
-    const offOb = onOutboxChange(() => {
+    load(bizDate);
+    const off = onOutboxChange(() => {
       const items = listOutbox();
       setOutboxCount(items.length);
-      setOutboxFailed(items.filter(i => i.status === 'failed' || i.status === 'conflict').length);
+      setOutboxIssues(items.filter(i => i.status === 'failed' || i.status === 'conflict').length);
     });
-    const t = setInterval(() => {
-      load();
-      loadActivity(1);
-    }, 60000);
-    return () => {
-      offOb();
-      clearInterval(t);
-    };
+    const t = setInterval(() => load(bizDate), 60000);
+    return () => { off(); clearInterval(t); };
   }, []);
 
   if (loading) return <CenterSpin />;
   if (error && !d) {
     return (
-      <div className="page">
-        <div className="card cc-error" role="alert">
-          <h3>Unable to load Operations Command Centre</h3>
-          <p className="muted">{error}</p>
-          <button className="btn btn-primary" onClick={() => load()}>Retry connection</button>
-        </div>
+      <div className="dash-error-card" role="alert">
+        <h3>Unable to load Dashboard</h3>
+        <p className="muted">{error}</p>
+        <button className="btn btn-primary" onClick={() => load()}>Retry</button>
       </div>
     );
   }
@@ -94,477 +222,354 @@ export default function Dashboard() {
   const o = d.occupancy;
   const usable = o.usable_capacity ?? Math.max(0, o.total - o.out_of_service);
   const occPct = o.occupancy_pct != null ? Number(o.occupancy_pct) : (usable > 0 ? Math.round((o.occupied / usable) * 1000) / 10 : 0);
-  const occTone = occPct >= 90 ? 'err' : occPct >= 75 ? 'warn' : 'ok';
   const finRestricted = Boolean(d.financial_restricted);
   const rev = d.revenue;
 
-  // Combine server alerts + live client offline sync alerts
+  // Real sparkline data from 7-day traffic & revenue series
+  const traffic7 = d.traffic_series || [];
+  const entriesSpark = traffic7.map((r: any) => Number(r.entries || 0));
+  const exitsSpark = traffic7.map((r: any) => Number(r.exits || 0));
+  const revSpark = (d.revenue_series_daily || []).slice(-7).map((r: any) => Number(r.total || 0));
+  const revDelta = rev && rev.yesterday > 0 ? Math.round(((rev.today - rev.yesterday) / rev.yesterday) * 100) : null;
+
+  // Revenue Trend chart series
+  const rawSeries = revRange === '7'
+    ? (d.revenue_series_daily || []).slice(-7)
+    : revRange === '30'
+      ? (d.revenue_series_daily30 || d.revenue_series_daily || [])
+      : (d.revenue_series_daily90 || d.revenue_series_daily30 || []);
+  const chartPoints = rawSeries.map((r: any) => ({
+    rawDate: r.d,
+    label: fmtD(r.d).slice(0, 6),
+    value: Number(r.total || 0)
+  }));
+
+  // Alerts list (real backend alerts + live offline sync alert)
   const alerts: any[] = [...(d.alerts || [])];
   if (outboxCount > 0) {
     alerts.unshift({
       id: 'offline-sync',
-      severity: outboxFailed > 0 ? 'critical' : 'warning',
-      category: 'connectivity',
-      title: outboxFailed > 0 ? 'Offline sync failures require review' : 'Pending offline synchronization',
-      message: `${outboxCount} local record(s) waiting to sync${outboxFailed > 0 ? ` (${outboxFailed} failed/conflict)` : ''}. Not yet saved on server.`,
+      severity: outboxIssues > 0 ? 'critical' : 'warning',
+      title: outboxIssues > 0 ? 'Offline sync failure' : 'Offline sync pending',
+      message: `${outboxCount} local record(s) awaiting sync`,
       link: '/notifications'
     });
   }
 
-  const daily7Series = (d.revenue_series_daily || []).slice(-7).map((r: any) => ({
-    label: fmtD(r.d).slice(0, 6),
-    value: Number(r.total || 0)
-  }));
-  const daily30Series = (d.revenue_series_daily30 || d.revenue_series_daily || []).map((r: any, i: number, arr: any[]) => ({
-    label: i === 0 || i === arr.length - 1 || i % 5 === 0 ? fmtD(r.d).slice(0, 6) : '',
-    value: Number(r.total || 0)
-  }));
-  const weeklySeries = (d.revenue_series_weekly || []).map((r: any) => ({
-    label: String(r.label || '').slice(-3),
-    value: Number(r.total || 0)
-  }));
-  const monthlySeries = (d.revenue_series_monthly || []).map((r: any) => ({
-    label: String(r.label || '').slice(2),
-    value: Number(r.total || 0)
-  }));
-  const activeChartSeries = revTab === 'daily7' ? daily7Series
-    : revTab === 'daily30' ? daily30Series
-      : revTab === 'weekly' ? weeklySeries : monthlySeries;
-  const pvc = d.paid_vs_comp || { paid: 0, complimentary: d.complimentary_today || 0 };
-  const pvcTotal = Math.max(1, pvc.paid + pvc.complimentary);
-  const trafficSeries = d.traffic_series || [];
+  // Monthly subscription performance buckets (real DB counts)
+  const subBuckets: { label: string; active: number; expiring: number }[] = d.monthly?.buckets || [];
+  const subMax = Math.max(1, ...subBuckets.flatMap(b => [b.active, b.expiring]));
 
-  const methodPie = rev ? [
-    { label: 'Cash', value: Number(rev.cash || 0) },
-    { label: 'M-Pesa', value: Number(rev.mpesa || 0) },
-    { label: 'Card', value: Number(rev.card || 0) }
-  ] : [];
+  // Occupancy ring geometry
+  const OR = 44, OC = 2 * Math.PI * OR;
+  const occDash = Math.min(OC, (Math.max(0, Math.min(100, occPct)) / 100) * OC);
+  const occColor = occPct >= 90 ? '#D64545' : occPct >= 75 ? '#E6A23C' : '#16865B';
 
-  const revDelta = rev && rev.yesterday > 0
-    ? Math.round(((rev.today - rev.yesterday) / rev.yesterday) * 100)
-    : null;
-
+  // Quick Actions (6 navy & gold rounded tiles matching mockup, RBAC filtered)
   const quickActions = [
-    { label: 'Vehicle Entry', to: '/entry', icon: 'carIn', perm: 'sessions.entry', tone: 'gold' },
-    { label: 'Vehicle Exit', to: '/exit', icon: 'carOut', perm: 'sessions.exit', tone: 'default' },
-    { label: 'Ticket Lookup', to: '/parking', icon: 'ticket', perm: 'sessions.view', tone: 'default' },
-    { label: 'Record Payment', to: '/payments', icon: 'card', perm: 'payments.view', tone: 'default' },
-    { label: 'Customer Lookup', to: '/customers', icon: 'users', perm: 'customers.view', tone: 'default' },
-    { label: 'Monthly Parking', to: '/monthly', icon: 'calendar', perm: 'monthly.view', tone: 'default' },
-    { label: d.my_shift ? 'Close Shift' : 'Open Shift', to: '/shifts', icon: 'clock', perm: 'shifts.view', tone: d.my_shift ? 'ok' : 'warn' },
-    { label: 'Reconciliation', to: '/reconciliation', icon: 'scale', perm: 'recon.view', tone: 'default' }
+    { label: 'Vehicle Entry', to: '/entry', icon: 'carIn', perm: 'sessions.entry', style: 'navy' },
+    { label: 'Vehicle Exit', to: '/exit', icon: 'carOut', perm: 'sessions.exit', style: 'gold' },
+    { label: 'Live Parking Map', to: '/live', icon: 'grid', perm: 'spaces.view', style: 'navy' },
+    { label: 'Manage Customers', to: '/customers', icon: 'users', perm: 'customers.view', style: 'gold' },
+    { label: 'View Reports', to: '/reports', icon: 'chart', perm: 'reports.view', style: 'navy' },
+    { label: 'Settings', to: '/settings', icon: 'settings', perm: 'settings.view', style: 'navy' }
   ].filter(a => has(a.perm));
 
-  // Ring geometry for occupancy gauge (r = 52 => circumference ~326.73)
-  const C = 2 * Math.PI * 52;
-  const occDash = Math.min(C, (Math.max(0, Math.min(100, occPct)) / 100) * C);
-  const ringColor = occPct >= 90 ? '#ef4444' : occPct >= 75 ? '#c9943e' : '#22c55e';
-
   return (
-    <div className="page cc-page">
-      {/* Command Centre Header */}
-      <div className="cc-hero">
-        <div>
-          <div className="cc-eyebrow">Marble Arch Hotel Nairobi · {d.timezone || 'Africa/Nairobi'}</div>
-          <h1 className="cc-title">Executive Operations Command Centre</h1>
-          <div className="cc-subtitle">
-            Business date: {fmtD(d.business_date || bizDate)} · {d.my_shift ? `Active shift #${d.my_shift.id} (${d.my_shift.station})` : 'No open shift on this account'}
-          </div>
+    <div className="dash-wrap">
+      {/* Luxury Marble Arch Hotel Hero Banner */}
+      <section className="ma-hero">
+        <img src="/hotel-banner.jpg" alt="Marble Arch Hotel Nairobi at dusk" className="ma-hero-img" />
+        <div className="ma-hero-overlay" />
+        <div className="ma-hero-content">
+          <h1 className="ma-hero-title">
+            <span>Marble Arch Hotel Nairobi</span>
+            <strong>Parking Management System</strong>
+          </h1>
+          <p className="ma-hero-sub">Smart Parking. Better Experience.</p>
         </div>
-        <div className="cc-hero-actions">
+        <NairobiSkylineSvg />
+        <div className="ma-hero-controls no-print">
           <input
             type="date"
-            className="input cc-date-input"
-            aria-label="Dashboard business date"
+            className="ma-hero-date"
+            aria-label="Filter dashboard by business date"
             value={bizDate}
             onChange={e => { setBizDate(e.target.value); load(e.target.value); }}
           />
-          {has('sessions.entry') && (
-            <Link className="btn btn-gold" to="/entry">
-              <Icon name="carIn" size={16} /> New Entry
-            </Link>
-          )}
-          <button className="btn btn-ghost" onClick={() => { load(bizDate); loadActivity(actPage); }}>
+          <button className="ma-hero-refresh" onClick={() => load(bizDate)} aria-label="Refresh dashboard">
             <Icon name="refresh" size={15} /> Refresh
           </button>
         </div>
-      </div>
+      </section>
 
       {error && <div className="alert alert-err" role="alert">{error}</div>}
 
-      {/* Executive KPI Section (10 real database metrics) */}
-      <section aria-label="Executive KPIs">
-        <div className="cc-kpi-grid cc-kpi-grid-5">
-          <div className={`cc-kpi cc-kpi-${occTone}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Currently Parked</span>
-              <Icon name="parking" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{o.active_sessions}</div>
-            <div className="cc-kpi-meta">{o.paid} paid · {o.monthly} monthly · {o.complimentary} comp</div>
-          </div>
-
-          <div className="cc-kpi">
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Entered Today</span>
-              <Icon name="carIn" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{d.entered_today}</div>
-            <div className="cc-kpi-meta">Avg stay {fmtDur(d.avg_duration_minutes || 0)}</div>
-          </div>
-
-          <div className="cc-kpi">
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Exited Today</span>
-              <Icon name="carOut" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{d.exited_today}</div>
-            <div className="cc-kpi-meta">{d.long_stay_count || 0} long-stay (24h+)</div>
-          </div>
-
-          <div className="cc-kpi cc-kpi-gold">
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Verified Revenue</span>
-              <Icon name="dollar" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val cc-kpi-money">
-              {finRestricted ? 'Restricted' : fmtMoney(rev?.today || 0, cur)}
-            </div>
-            <div className="cc-kpi-meta">
-              {finRestricted
-                ? 'Requires finance role'
-                : revDelta != null ? `${revDelta >= 0 ? '+' : ''}${revDelta}% vs yesterday` : 'Excludes complimentary'}
+      {/* Row 1: Vibrant Executive KPI Tiles (Real DB Metrics) */}
+      <section className="kpi-row-6" aria-label="Key performance indicators">
+        <div className="kpi-tile kpi-blue">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="parking" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val">{o.active_sessions}</div>
+              <div className="kpi-tile-lbl">Vehicles Parked</div>
             </div>
           </div>
-
-          <div className={`cc-kpi cc-kpi-${o.available === 0 ? 'err' : 'ok'}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Available Bays</span>
-              <Icon name="grid" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{o.available}</div>
-            <div className="cc-kpi-meta">Of {usable} usable ({o.out_of_service} OOS)</div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">{o.paid} paid · {o.monthly} mo</span>
+            <MiniSparkline values={entriesSpark} />
           </div>
+        </div>
 
-          <div className={`cc-kpi cc-kpi-${occTone}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Occupied Bays</span>
-              <Icon name="sliders" size={16} className="cc-kpi-icon" />
+        <div className="kpi-tile kpi-green">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="grid" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val">{o.available}</div>
+              <div className="kpi-tile-lbl">Available Spaces</div>
             </div>
-            <div className="cc-kpi-val">{o.occupied}</div>
-            <div className="cc-kpi-meta">{occPct}% usable utilization</div>
           </div>
-
-          <div className="cc-kpi">
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Complimentary</span>
-              <Icon name="gift" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{d.complimentary_today ?? 0}</div>
-            <div className="cc-kpi-meta">Authorized · KES 0 revenue</div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">{usable} usable</span>
+            <MiniSparkline values={exitsSpark} />
           </div>
+        </div>
 
-          <div className="cc-kpi">
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Monthly Subscribers</span>
-              <Icon name="calendar" size={16} className="cc-kpi-icon" />
+        <div className="kpi-tile kpi-royal">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="carIn" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val">{d.entered_today}</div>
+              <div className="kpi-tile-lbl">Today's Entries</div>
             </div>
-            <div className="cc-kpi-val">{d.monthly.active}</div>
-            <div className="cc-kpi-meta">{d.monthly.expiring?.length || 0} expiring in 7d</div>
           </div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">Comp: {d.complimentary_today ?? 0}</span>
+            <MiniSparkline values={entriesSpark} />
+          </div>
+        </div>
 
-          <div className={`cc-kpi ${!finRestricted && (rev?.outstanding || 0) > 0 ? 'cc-kpi-warn' : ''}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Outstanding</span>
-              <Icon name="receipt" size={16} className="cc-kpi-icon" />
+        <div className="kpi-tile kpi-indigo">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="carOut" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val">{d.exited_today}</div>
+              <div className="kpi-tile-lbl">Today's Exits</div>
             </div>
-            <div className="cc-kpi-val cc-kpi-money">
+          </div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">Monthly: {d.monthly?.active ?? 0}</span>
+            <MiniSparkline values={exitsSpark} />
+          </div>
+        </div>
+
+        <div className="kpi-tile kpi-gold">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="dollar" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val kpi-val-money">
+                {finRestricted ? 'Restricted' : `${cur} ${(rev?.today || 0).toLocaleString('en-KE')}`}
+              </div>
+              <div className="kpi-tile-lbl">Today's Revenue</div>
+            </div>
+          </div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">
+              {finRestricted ? 'No access' : revDelta != null ? `${revDelta >= 0 ? '↑ +' : '↓ '}${revDelta}% vs yday` : 'Verified'}
+            </span>
+            {!finRestricted && <MiniSparkline values={revSpark} />}
+          </div>
+        </div>
+
+        <div className="kpi-tile kpi-red">
+          <div className="kpi-tile-main">
+            <span className="kpi-tile-ico"><Icon name="alert" size={22} /></span>
+            <div>
+              <div className="kpi-tile-val">
+                {finRestricted ? '—' : (rev?.outstanding_count || 0)}
+              </div>
+              <div className="kpi-tile-lbl">Outstanding</div>
+            </div>
+          </div>
+          <div className="kpi-tile-foot">
+            <span className="kpi-pill">
               {finRestricted ? 'Restricted' : fmtMoney(rev?.outstanding || 0, cur)}
-            </div>
-            <div className="cc-kpi-meta">
-              {finRestricted ? 'Requires finance role' : `${rev?.outstanding_count || 0} unpaid active ticket(s)`}
-            </div>
-          </div>
-
-          <div className={`cc-kpi cc-kpi-${d.my_shift ? 'ok' : 'warn'}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Current Shift</span>
-              <Icon name="clock" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val cc-kpi-money">{d.my_shift ? `Open #${d.my_shift.id}` : 'Closed'}</div>
-            <div className="cc-kpi-meta">{d.active_attendants ?? 0} staff on shift now</div>
+            </span>
           </div>
         </div>
       </section>
 
-      {/* Quick Operational Actions */}
-      {quickActions.length > 0 && (
-        <section className="cc-panel" aria-label="Quick operational actions">
-          <div className="cc-panel-head">
-            <h3>Quick Operational Actions</h3>
+      {/* Row 2: Revenue Trend + Payment Methods + Occupancy + Alerts */}
+      <section className="dash-row-mid">
+        {/* Revenue Trend Card */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="chart" size={18} /> Revenue Trend</h3>
+            {!finRestricted && (
+              <div className="seg-pills" role="tablist" aria-label="Revenue trend range">
+                {(['7', '30', '90'] as const).map(r => (
+                  <button
+                    key={r}
+                    role="tab"
+                    aria-selected={revRange === r}
+                    className={`seg-pill ${revRange === r ? 'on' : ''}`}
+                    onClick={() => setRevRange(r)}
+                  >
+                    {r} Days
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <div className="cc-actions-grid">
-            {quickActions.map(a => (
-              <Link key={a.to + a.label} to={a.to} className={`cc-action cc-action-${a.tone}`}>
-                <span className="cc-action-icon"><Icon name={a.icon} size={18} /></span>
-                <span>{a.label}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
+          {finRestricted
+            ? <div className="dash-empty-box">Financial revenue analytics require finance role permissions.</div>
+            : <RevenueAreaChart points={chartPoints} cur={cur} />}
+        </div>
 
-      {/* Live Occupancy + Operational Alerts */}
-      <div className="cc-grid-2">
-        <section className="cc-panel" aria-label="Live parking occupancy">
-          <div className="cc-panel-head">
-            <h3>Live Parking Occupancy</h3>
-            <Link className="link" to="/live">View bay map →</Link>
+        {/* Payment Methods Card */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="card" size={18} /> Payment Methods</h3>
           </div>
-          <div className="cc-occ-body">
-            <svg viewBox="0 0 130 130" className="cc-gauge" role="img" aria-label={`${occPct}% occupancy`}>
-              <circle cx="65" cy="65" r="52" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="13" />
-              <circle
-                cx="65" cy="65" r="52" fill="none" stroke={ringColor} strokeWidth="13"
-                strokeDasharray={`${occDash} ${C}`} strokeLinecap="round" transform="rotate(-90 65 65)"
-              />
-              <text x="65" y="63" textAnchor="middle" className="cc-gauge-val">{occPct}%</text>
-              <text x="65" y="80" textAnchor="middle" className="cc-gauge-sub">OCCUPIED</text>
-            </svg>
-            <div className="cc-occ-stats">
-              <div className="cc-occ-row"><span>Total capacity</span><b>{o.total}</b></div>
-              <div className="cc-occ-row"><span>Usable capacity</span><b>{usable}</b></div>
-              <div className="cc-occ-row"><span className="dot-lbl"><i className="sw sw-occupied" />Occupied</span><b>{o.occupied}</b></div>
-              <div className="cc-occ-row"><span className="dot-lbl"><i className="sw sw-available" />Available</span><b className="txt-ok">{o.available}</b></div>
-              <div className="cc-occ-row"><span className="dot-lbl"><i className="sw sw-reserved" />Reserved</span><b>{o.reserved}</b></div>
-              <div className="cc-occ-row"><span className="dot-lbl"><i className="sw sw-oos" />Disabled / Unavailable</span><b>{o.out_of_service}</b></div>
-            </div>
-          </div>
-          <div className="cc-formula">
-            Occupancy % = ({o.occupied} occupied ÷ {usable} usable) × 100 = <b>{occPct}%</b>
-          </div>
-        </section>
+          {finRestricted
+            ? <div className="dash-empty-box">Restricted to authorized finance roles.</div>
+            : <PaymentDonut cash={rev?.cash || 0} mpesa={rev?.mpesa || 0} card={rev?.card || 0} total={rev?.today || 0} cur={cur} />}
+        </div>
 
-        <section className="cc-panel" aria-label="Operational alerts">
-          <div className="cc-panel-head">
-            <h3>Operational Alerts</h3>
-            <Badge tone={alerts.some(a => a.severity === 'critical') ? 'err' : alerts.length ? 'warn' : 'ok'}>
-              {alerts.length ? `${alerts.length} active` : 'All clear'}
-            </Badge>
+        {/* Parking Occupancy Card */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="parking" size={18} /> Parking Occupancy</h3>
           </div>
-          {alerts.length === 0 ? (
-            <div className="cc-clear">
-              <Icon name="check" size={26} />
-              <div>
-                <b>All systems nominal</b>
-                <div className="muted">No active operational, payment, shift, or backup alerts.</div>
+          <div className="occ-card-body">
+            <div className="occ-ring-wrap">
+              <svg viewBox="0 0 112 112" className="occ-ring-svg" role="img" aria-label={`${occPct}% occupancy`}>
+                <circle cx="56" cy="56" r={OR} fill="none" stroke="#E8ECF2" strokeWidth="13" />
+                <circle
+                  cx="56" cy="56" r={OR} fill="none" stroke={occColor} strokeWidth="13"
+                  strokeDasharray={`${occDash} ${OC}`} strokeLinecap="round" transform="rotate(-90 56 56)"
+                />
+              </svg>
+              <div className="occ-ring-center">
+                <b>{occPct}%</b>
+                <span>Occupancy</span>
               </div>
             </div>
+            <div className="occ-card-stats">
+              <div><span>Total Capacity</span><b>{usable}</b></div>
+              <div><span>Occupied</span><b style={{ color: '#D64545' }}>{o.occupied}</b></div>
+              <div><span>Available</span><b style={{ color: '#16865B' }}>{o.available}</b></div>
+            </div>
+          </div>
+        </div>
+
+        {/* Management Alerts Card */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="bell" size={18} /> Management Alerts</h3>
+            <Link to="/notifications" className="dash-link">View All &rarr;</Link>
+          </div>
+          {alerts.length === 0 ? (
+            <div className="alerts-empty">
+              <Icon name="check" size={22} />
+              <span>All systems nominal. No pending alerts.</span>
+            </div>
           ) : (
-            <div className="cc-alerts-list">
-              {alerts.slice(0, 7).map((a: any) => (
-                <Link key={a.id} to={a.link} className={`cc-alert-item cc-alert-${a.severity}`}>
-                  <span className="cc-alert-icon"><Icon name="alert" size={16} /></span>
-                  <div className="cc-alert-body">
-                    <div className="cc-alert-title">{a.title}</div>
-                    <div className="cc-alert-msg">{a.message}</div>
+            <div className="mgmt-alerts">
+              {alerts.slice(0, 4).map(a => (
+                <Link key={a.id} to={a.link} className={`mgmt-alert is-${a.severity}`}>
+                  <span className="mgmt-alert-ico"><Icon name={a.severity === 'critical' ? 'alert' : 'bell'} size={15} /></span>
+                  <div className="mgmt-alert-txt">
+                    <b>{a.title}</b>
+                    <span>{a.message}</span>
                   </div>
-                  <span className="cc-alert-arrow">→</span>
                 </Link>
               ))}
             </div>
           )}
-        </section>
-      </div>
+        </div>
+      </section>
 
-      {/* Revenue Intelligence Section */}
-      {!finRestricted && rev && (
-        <section className="cc-panel" aria-label="Revenue intelligence">
-          <div className="cc-panel-head">
-            <div>
-              <h3>Revenue Intelligence</h3>
-              <div className="muted">Settled cash, M-Pesa & card collections · Complimentary parking excluded from revenue</div>
+      {/* Row 3: Recent Activity + Quick Actions + Monthly Subscription Performance */}
+      <section className="dash-row-bot">
+        {/* Recent Activity */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="clock" size={18} /> Recent Activity</h3>
+            {has('sessions.view') && <Link to="/parking" className="dash-link">View All &rarr;</Link>}
+          </div>
+          {recent.length === 0 ? (
+            <div className="dash-empty-box">No recent vehicle activity recorded yet.</div>
+          ) : (
+            <div className="ra-list">
+              {recent.map((r: any) => {
+                const isExit = r.status === 'exited';
+                return (
+                  <div key={r.id} className="ra-row">
+                    <span className="ra-plate">{r.registration}</span>
+                    <span className={`ra-pill ${isExit ? 'is-exit' : 'is-entry'}`}>
+                      {isExit ? 'Exit' : 'Entry'}
+                    </span>
+                    <span className="ra-desc">
+                      {isExit && r.actual_paid > 0
+                        ? `Paid ${fmtMoney(r.actual_paid, cur)}`
+                        : (r.category_name || 'Parking')}
+                    </span>
+                    <span className="ra-time">{fmtShortTime(isExit ? r.exit_time : r.entry_time)}</span>
+                  </div>
+                );
+              })}
             </div>
-            <div className="cc-seg" role="tablist" aria-label="Revenue chart timeframe">
-              {(['daily7', 'daily30', 'weekly', 'monthly'] as const).map(tab => (
-                <button
-                  key={tab}
-                  role="tab"
-                  aria-selected={revTab === tab}
-                  className={`cc-seg-btn ${revTab === tab ? 'on' : ''}`}
-                  onClick={() => setRevTab(tab)}
-                >
-                  {tab === 'daily7' ? '7 Days' : tab === 'daily30' ? '30 Days' : tab === 'weekly' ? 'Weekly (8w)' : 'Monthly (6m)'}
-                </button>
+          )}
+        </div>
+
+        {/* Quick Actions */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="sliders" size={18} /> Quick Actions</h3>
+          </div>
+          <div className="qa-grid-6">
+            {quickActions.map(a => (
+              <Link key={a.to + a.label} to={a.to} className={`qa-tile qa-${a.style}`}>
+                <Icon name={a.icon} size={22} />
+                <span>{a.label}</span>
+              </Link>
+            ))}
+          </div>
+        </div>
+
+        {/* Monthly Subscription Performance */}
+        <div className="dash-card">
+          <div className="dash-card-head">
+            <h3><Icon name="calendar" size={18} /> Monthly Subscription Performance</h3>
+            <div className="sub-legend">
+              <span><i style={{ background: '#203D65' }} />Active</span>
+              <span><i style={{ background: '#C9A44C' }} />Expiring</span>
+            </div>
+          </div>
+          {subBuckets.every(b => b.active === 0 && b.expiring === 0) ? (
+            <div className="dash-empty-box">No monthly subscriptions recorded for this month yet.</div>
+          ) : (
+            <div className="sub-bars">
+              {subBuckets.map(b => (
+                <div key={b.label} className="sub-col">
+                  <div className="sub-pair">
+                    <div className="sub-bar-wrap">
+                      <small>{b.active}</small>
+                      <i className="sub-b-active" style={{ height: `${Math.max(4, Math.round((b.active / subMax) * 100))}%` }} />
+                    </div>
+                    <div className="sub-bar-wrap">
+                      <small>{b.expiring}</small>
+                      <i className="sub-b-exp" style={{ height: `${Math.max(4, Math.round((b.expiring / subMax) * 100))}%` }} />
+                    </div>
+                  </div>
+                  <span className="sub-lbl">{b.label}</span>
+                </div>
               ))}
             </div>
-          </div>
-
-          <div className="cc-rev-strip">
-            <div className="cc-rev-cell"><span>Selected Day</span><b>{fmtMoney(rev.today, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Previous Day</span><b>{fmtMoney(rev.yesterday, cur)}</b></div>
-            <div className="cc-rev-cell"><span>7-Day Total</span><b>{fmtMoney(rev.week, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Month to Date</span><b className="txt-gold">{fmtMoney(rev.month, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Refunds (Day)</span><b className={rev.refunds_today > 0 ? 'txt-err' : ''}>{fmtMoney(rev.refunds_today, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Complimentary</span><b>{rev.complimentary_today} vehicle(s)</b></div>
-          </div>
-
-          <div className="cc-grid-rev-charts">
-            <div className="cc-chart-box">
-              <div className="cc-chart-sub">{revTab === 'daily7' ? 'Daily collections (last 7 days)' : revTab === 'daily30' ? 'Daily collections (last 30 days)' : revTab === 'weekly' ? 'Weekly collections (last 8 weeks)' : 'Monthly collections (last 6 months)'}</div>
-              {activeChartSeries.length === 0 || activeChartSeries.every((x: any) => x.value === 0)
-                ? <Empty title="No revenue recorded in this period" />
-                : <BarChart data={activeChartSeries} goldLast />}
-            </div>
-            <div className="cc-chart-box">
-              <div className="cc-chart-sub">Payment method breakdown ({cur})</div>
-              <PieChart
-                data={methodPie}
-                center={rev.today > 0 ? `${Math.round(rev.today)}` : '0'}
-              />
-              <div className="cc-method-summary">
-                <div><span>Cash:</span> <b>{fmtMoney(rev.cash, cur)}</b></div>
-                <div><span>M-Pesa:</span> <b>{fmtMoney(rev.mpesa, cur)}</b></div>
-                <div><span>Card:</span> <b>{fmtMoney(rev.card, cur)}</b></div>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Traffic Trends, Paid vs Complimentary & Monthly Performance */}
-      <div className="cc-grid-3">
-        <section className="cc-panel" aria-label="Daily entry and exit trends">
-          <div className="cc-panel-head"><h3>7-Day Entry & Exit Trends</h3></div>
-          <div className="cc-trend-bars">
-            {trafficSeries.map((r: any) => {
-              const mx = Math.max(1, ...trafficSeries.map((x: any) => Math.max(x.entries || 0, x.exits || 0)));
-              return (
-                <div key={r.d} className="cc-trend-col" title={`${fmtD(r.d)}: ${r.entries} entries, ${r.exits} exits`}>
-                  <div className="cc-trend-pair">
-                    <i className="cc-tb-in" style={{ height: `${Math.max(4, Math.round(((r.entries || 0) / mx) * 100))}%` }} />
-                    <i className="cc-tb-out" style={{ height: `${Math.max(4, Math.round(((r.exits || 0) / mx) * 100))}%` }} />
-                  </div>
-                  <span>{fmtD(r.d).slice(0, 2)}</span>
-                </div>
-              );
-            })}
-          </div>
-          <div className="cc-trend-legend">
-            <span><i className="sw sw-occupied" />Entries</span>
-            <span><i className="sw sw-available" />Exits</span>
-          </div>
-        </section>
-
-        <section className="cc-panel" aria-label="Paid versus complimentary vehicles">
-          <div className="cc-panel-head"><h3>Paid vs Complimentary</h3></div>
-          <div className="cc-split-bar">
-            <div className="cc-split-paid" style={{ width: `${Math.round((pvc.paid / pvcTotal) * 100)}%` }} />
-            <div className="cc-split-comp" style={{ width: `${Math.round((pvc.complimentary / pvcTotal) * 100)}%` }} />
-          </div>
-          <div className="cc-occ-stats" style={{ marginTop: 14 }}>
-            <div className="cc-occ-row"><span>Paid entries</span><b>{pvc.paid}</b></div>
-            <div className="cc-occ-row"><span>Complimentary</span><b className="txt-gold">{pvc.complimentary}</b></div>
-            <div className="cc-occ-row"><span>Pending approvals</span><b>{(d.approvals?.pending_discounts || 0) + (d.approvals?.pending_refunds || 0)}</b></div>
-          </div>
-        </section>
-
-        <section className="cc-panel" aria-label="Monthly subscription performance">
-          <div className="cc-panel-head">
-            <h3>Monthly Subscriptions</h3>
-            {has('monthly.view') && <Link className="link" to="/monthly">Manage →</Link>}
-          </div>
-          <div className="cc-occ-stats">
-            <div className="cc-occ-row"><span>Active subscribers</span><b className="txt-ok">{d.monthly.active}</b></div>
-            <div className="cc-occ-row"><span>New this month</span><b>{d.monthly.new_this_month ?? 0}</b></div>
-            <div className="cc-occ-row"><span>Expiring in 7 days</span><b className="txt-gold">{d.monthly.expiring?.length || 0}</b></div>
-            <div className="cc-occ-row"><span>Expired</span><b>{d.monthly.expired}</b></div>
-            {!finRestricted && <div className="cc-occ-row"><span>Revenue (MTD)</span><b className="txt-gold">{fmtMoney(d.monthly.revenue_month || 0, cur)}</b></div>}
-          </div>
-        </section>
-      </div>
-
-      {/* Live Vehicle Activity Table */}
-      {has('sessions.view') && (
-        <section className="cc-panel" aria-label="Live vehicle activity">
-          <div className="cc-panel-head">
-            <div>
-              <h3>Live Vehicle Activity</h3>
-              <div className="muted">Real-time entries, duration, status, attendant & expected/actual fees</div>
-            </div>
-            <Link className="link" to="/parking">Full ticket log →</Link>
-          </div>
-
-          <div className="filters cc-filters">
-            <input
-              className="input"
-              placeholder="Search plate or ticket…"
-              aria-label="Filter by plate or ticket"
-              value={actQ}
-              onChange={e => setActQ(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && loadActivity(1)}
-            />
-            <select className="input" aria-label="Filter by status" value={actStatus} onChange={e => setActStatus(e.target.value)}>
-              <option value="active">Active (Parked)</option>
-              <option value="exited">Exited</option>
-              <option value="voided">Voided</option>
-              <option value="">All statuses</option>
-            </select>
-            <input
-              type="date"
-              className="input"
-              aria-label="Filter by date"
-              value={actDate}
-              onChange={e => setActDate(e.target.value)}
-            />
-            <button className="btn btn-primary btn-sm" onClick={() => loadActivity(1)}>Apply</button>
-          </div>
-
-          {actLoading && !activity ? <CenterSpin /> : null}
-          {activity && activity.data.length === 0 && (
-            <Empty title="No vehicle activity matches your filters" hint="Try clearing filters or registering a new entry." />
           )}
-          {activity && activity.data.length > 0 && (
-            <>
-              <div className="table-scroll">
-                <table className="table table-sm table-cards">
-                  <thead>
-                    <tr>
-                      <th>Ticket</th>
-                      <th>Registration</th>
-                      <th>Category</th>
-                      <th>Entry Time</th>
-                      <th>Duration</th>
-                      <th>Status</th>
-                      <th>Attendant</th>
-                      <th style={{ textAlign: 'right' }}>Expected / Paid</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activity.data.map((row: any) => (
-                      <tr key={row.id}>
-                        <td data-l="Ticket"><Link to={`/parking?ticket=${row.ticket_no}`}><b>{row.ticket_no}</b></Link></td>
-                        <td data-l="Registration"><span className="plate-chip">{row.registration}</span></td>
-                        <td data-l="Category">{row.category_name}</td>
-                        <td data-l="Entry Time" className="muted">{fmtDT(row.entry_time)}</td>
-                        <td data-l="Duration">{fmtDur(row.duration_minutes)}</td>
-                        <td data-l="Status"><Badge tone={statusTone(row.status)}>{row.status}</Badge></td>
-                        <td data-l="Attendant">{row.attendant_name || row.attendant_username || '-'}</td>
-                        <td data-l="Fee" style={{ textAlign: 'right' }}>
-                          {row.category_kind === 'complimentary'
-                            ? <Badge tone="info">Comp</Badge>
-                            : <span className="money">{fmtMoney(row.status === 'active' ? row.expected_fee : row.actual_fee, cur)}</span>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <Pagination page={activity.page} totalPages={activity.totalPages} total={activity.total} onPage={loadActivity} />
-            </>
-          )}
-        </section>
-      )}
+        </div>
+      </section>
     </div>
   );
 }
