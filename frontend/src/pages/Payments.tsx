@@ -12,7 +12,15 @@ export default function Payments() {
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
   const [params] = useSearchParams();
-  const [tab, setTab] = useState('all');
+  const [tab, setTab] = useState(() => {
+    const t = params.get('tab');
+    return t === 'mpesa' || t === 'refunds' ? t : 'all';
+  });
+  useEffect(() => {
+    const t = params.get('tab');
+    if (t === 'mpesa' || t === 'refunds') setTab(t);
+    else if (!t) setTab('all');
+  }, [params]);
   const [list, setList] = useState<Page<Payment> | null>(null);
   const [totals, setTotals] = useState<any[]>([]);
   const [from, setFrom] = useState(todayStr());
@@ -148,8 +156,8 @@ export default function Payments() {
           <h3>M-Pesa (Daraja)</h3>
           {mpesa && (
             mpesa.configured
-              ? <div className="alert alert-ok">✅ M-Pesa API connected (env: {mpesa.env}, shortcode {mpesa.shortcodeMasked}). STK push available at exit.</div>
-              : <div className="alert alert-warn">⚠️ M-Pesa API <b>not configured</b>. Gate payments are recorded <b>manually</b> from customer SMS codes and flagged unverified. Configure {mpesa.requiredEnv?.join(', ')} on the server to enable STK push.</div>
+              ? <div className="alert alert-ok">M-Pesa Daraja API connected (env: {mpesa.env}, shortcode {mpesa.shortcodeMasked}). STK push available at exit.</div>
+              : <div className="alert alert-warn">M-Pesa Daraja API <b>not configured</b>. Gate payments are recorded <b>manually</b> from customer SMS codes and clearly flagged <b>unverified</b>. Configure {mpesa.requiredEnv?.join(', ')} on the server to enable STK push.</div>
           )}
           <h4>STK transactions</h4>
           {txns.length === 0 && <p className="muted">No STK transactions yet.</p>}

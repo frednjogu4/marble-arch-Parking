@@ -268,7 +268,8 @@ export function downloadCsv(filename: string, rows: Record<string, any>[]) {
   URL.revokeObjectURL(a.href);
 }
 
-// ---------------- formatters ----------------
+// ---------------- formatters (Africa/Nairobi EAT business timezone) ----------------
+export const BUSINESS_TIMEZONE = 'Africa/Nairobi';
 export const fmtMoney = (n: number | string | null | undefined, cur = 'KES') => {
   const v = Number(n) || 0;
   return `${cur} ${v.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -278,16 +279,22 @@ export function fmtDT(iso: string | null | undefined): string {
   if (!iso) return '-';
   const d = new Date(iso);
   if (isNaN(d.getTime())) return String(iso);
-  return d.toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleString('en-GB', {
+    timeZone: BUSINESS_TIMEZONE, day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+  });
 }
 export function fmtD(iso: string | null | undefined): string {
   if (!iso) return '-';
   if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
     const [y, m, d] = iso.split('-').map(Number);
-    return new Date(y, m - 1, d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+    return new Date(Date.UTC(y, m - 1, d, 12)).toLocaleDateString('en-GB', {
+      timeZone: BUSINESS_TIMEZONE, day: '2-digit', month: 'short', year: 'numeric'
+    });
   }
   const d = new Date(iso);
-  return isNaN(d.getTime()) ? String(iso) : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  return isNaN(d.getTime()) ? String(iso) : d.toLocaleDateString('en-GB', {
+    timeZone: BUSINESS_TIMEZONE, day: '2-digit', month: 'short', year: 'numeric'
+  });
 }
 export function fmtDur(minutes: number): string {
   const m = Math.max(0, Math.floor(minutes || 0));
@@ -297,8 +304,16 @@ export function fmtDur(minutes: number): string {
   return `${mm}m`;
 }
 export const todayStr = () => {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: BUSINESS_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const get = (t: string) => (parts.find(p => p.type === t) || {}).value || '';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  } catch {
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
 };
 export const errMsg = (e: any) => (e instanceof ApiError ? e.message : (e?.message || 'Unexpected error'));

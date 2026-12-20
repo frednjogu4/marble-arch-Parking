@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { get, post, put, todayStr, fmtMoney, fmtDT, errMsg } from '../api';
 import { useAuth } from '../auth';
 import { useToast, Field, Badge, Empty, Modal, Tabs, CenterSpin, statusTone } from '../ui';
@@ -9,7 +10,15 @@ export default function Promotions() {
   const toast = useToast();
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
-  const [tab, setTab] = useState('discounts');
+  const [params] = useSearchParams();
+  const [tab, setTab] = useState(() => {
+    const t = params.get('tab');
+    return t === 'comp' || t === 'promos' || t === 'discounts' ? t : 'discounts';
+  });
+  useEffect(() => {
+    const t = params.get('tab');
+    if (t === 'comp' || t === 'promos' || t === 'discounts') setTab(t);
+  }, [params]);
   const [promos, setPromos] = useState<any[]>([]);
   const [discounts, setDiscounts] = useState<any[]>([]);
   const [comp, setComp] = useState<any[]>([]);

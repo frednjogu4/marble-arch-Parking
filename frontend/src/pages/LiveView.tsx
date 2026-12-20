@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { get, post, fmtDT, errMsg } from '../api';
+import { get, post, put, fmtDT, errMsg } from '../api';
 import { useAuth } from '../auth';
 import { useToast, Modal, Field, Badge, CenterSpin, statusTone } from '../ui';
+import { Icon } from '../components/Icons';
 import { PrintSheet, TicketPrint } from '../print';
 import { useSettings } from '../components/Layout';
 import type { Space, Session } from '../types';
@@ -19,6 +20,10 @@ export default function LiveView() {
   const [detail, setDetail] = useState<Session | null>(null);
   const [moveTo, setMoveTo] = useState('');
   const [ticket, setTicket] = useState<Session | null>(null);
+  const [bayStatus, setBayStatus] = useState('');
+  const [bayType, setBayType] = useState('');
+  const [bayNotes, setBayNotes] = useState('');
+  const [bayBusy, setBayBusy] = useState(false);
 
   const load = async (silent = false) => {
     try {
@@ -42,12 +47,29 @@ export default function LiveView() {
   const openSpace = async (s: Space) => {
     setSel(s);
     setDetail(null);
+    setBayStatus(s.status === 'occupied' ? 'available' : s.status);
+    setBayType(s.space_type || 'standard');
+    setBayNotes(s.notes || '');
     if (s.current_session_id) {
       try {
         const r = await get<{ data: Session }>(`/api/sessions/${s.current_session_id}`);
         setDetail(r.data);
       } catch {}
     }
+  };
+
+  const saveBay = async () => {
+    if (!sel) return;
+    setBayBusy(true);
+    try {
+      const body: any = { space_type: bayType, notes: bayNotes };
+      if (sel.status !== 'occupied') body.status = bayStatus;
+      await put(`/api/spaces/${sel.id}`, body);
+      toast(`Bay ${sel.code} updated and audited`, 'ok');
+      await load(true);
+      setSel(null);
+    } catch (e: any) { toast(errMsg(e), 'err'); }
+    finally { setBayBusy(false); }
   };
 
   const doMove = async () => {
@@ -169,7 +191,37 @@ export default function LiveView() {
               <button className="btn" onClick={doMove} disabled={!moveTo}>Move</button>
             </div>
           )}
-          {detail && <div className="btn-row"><button className="btn" onClick={reprint}>🖨 Reprint ticket</button></div>}
+          {detail && <div className="btn-row"><button className="btn" onClick={reprint}><Icon name="printer" size={15} /> Reprint ticket</button></div>}
+          {has('spaces.manage') && (
+            <div className="bay-manage-box">
+              <h4>Bay Management (audited)</h4>
+              <div className="form-grid">
+                {sel.status !== 'occupied' && (
+                  <Field label="Status">
+                    <select className="input" value={bayStatus} onChange={e => setBayStatus(e.target.value)}>
+                      <option value="available">Available</option>
+                      <option value="reserved">Reserved</option>
+                      <option value="out_of_service">Out of service</option>
+                    </select>
+                  </Field>
+                )}
+                <Field label="Bay type">
+                  <select className="input" value={bayType} onChange={e => setBayType(e.target.value)}>
+                    <option value="standard">Standard</option>
+                    <option value="reserved">Reserved</option>
+                    <option value="vip">VIP</option>
+                    <option value="disabled">Disabled</option>
+                    <option value="staff">Staff</option>
+                    <option value="motorcycle">Motorcycle</option>
+                  </select>
+                </Field>
+              </div>
+              <Field label="Notes / reason">
+                <input className="input" value={bayNotes} onChange={e => setBayNotes(e.target.value)} placeholder="e.g. Reserved for conference VIP or maintenance" />
+              </Field>
+              <button className="btn btn-primary btn-sm" onClick={saveBay} disabled={bayBusy}>{bayBusy ? 'Saving…' : 'Save bay settings'}</button>
+            </div>
+          )}
         </Modal>
       )}
 

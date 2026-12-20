@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { get, post, put, del, fmtDT, errMsg } from '../api';
 import { useAuth } from '../auth';
 import { useToast, Field, Badge, Empty, Modal, Pagination, CenterSpin } from '../ui';
@@ -16,7 +17,11 @@ export default function Users() {
   const [edit, setEdit] = useState<any>(null);
   const [showPw, setShowPw] = useState<any>(null);
   const [pw, setPw] = useState('');
-  const [showMatrix, setShowMatrix] = useState(false);
+  const [params] = useSearchParams();
+  const [showMatrix, setShowMatrix] = useState(() => params.get('tab') === 'roles');
+  useEffect(() => {
+    if (params.get('tab') === 'roles') setShowMatrix(true);
+  }, [params]);
   const [f, setF] = useState({ full_name: '', username: '', email: '', phone: '', password: '', role_id: '', active: true });
 
   const load = async (page = 1) => {

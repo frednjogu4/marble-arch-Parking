@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { get, fmtMoney, fmtD, fmtDT, fmtDur, errMsg, listOutbox, onOutboxChange } from '../api';
+import { get, fmtMoney, fmtD, fmtDT, fmtDur, todayStr, errMsg, listOutbox, onOutboxChange } from '../api';
 import { useAuth } from '../auth';
 import { Badge, CenterSpin, Empty, Pagination, statusTone, BarChart, PieChart } from '../ui';
 import { Icon } from '../components/Icons';
@@ -10,7 +10,8 @@ export default function Dashboard() {
   const [d, setD] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [revTab, setRevTab] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [revTab, setRevTab] = useState<'daily7' | 'daily30' | 'weekly' | 'monthly'>('daily7');
+  const [bizDate, setBizDate] = useState(() => todayStr());
   const [outboxCount, setOutboxCount] = useState(() => listOutbox().length);
   const [outboxFailed, setOutboxFailed] = useState(() => listOutbox().filter(i => i.status === 'failed' || i.status === 'conflict').length);
 
@@ -26,10 +27,11 @@ export default function Dashboard() {
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
 
-  const load = async () => {
+  const load = async (dateOverride?: string) => {
+    const dt = dateOverride ?? bizDate;
     setError('');
     try {
-      setD(await get('/api/dashboard'));
+      setD(await get(`/api/dashboard?date=${encodeURIComponent(dt)}`));
     } catch (e: any) {
       setError(errMsg(e));
     } finally {
@@ -82,7 +84,7 @@ export default function Dashboard() {
         <div className="card cc-error" role="alert">
           <h3>Unable to load Operations Command Centre</h3>
           <p className="muted">{error}</p>
-          <button className="btn btn-primary" onClick={load}>Retry connection</button>
+          <button className="btn btn-primary" onClick={() => load()}>Retry connection</button>
         </div>
       </div>
     );
@@ -109,8 +111,12 @@ export default function Dashboard() {
     });
   }
 
-  const dailySeries = (d.revenue_series_daily || []).map((r: any) => ({
+  const daily7Series = (d.revenue_series_daily || []).slice(-7).map((r: any) => ({
     label: fmtD(r.d).slice(0, 6),
+    value: Number(r.total || 0)
+  }));
+  const daily30Series = (d.revenue_series_daily30 || d.revenue_series_daily || []).map((r: any, i: number, arr: any[]) => ({
+    label: i === 0 || i === arr.length - 1 || i % 5 === 0 ? fmtD(r.d).slice(0, 6) : '',
     value: Number(r.total || 0)
   }));
   const weeklySeries = (d.revenue_series_weekly || []).map((r: any) => ({
@@ -121,7 +127,12 @@ export default function Dashboard() {
     label: String(r.label || '').slice(2),
     value: Number(r.total || 0)
   }));
-  const activeChartSeries = revTab === 'daily' ? dailySeries : revTab === 'weekly' ? weeklySeries : monthlySeries;
+  const activeChartSeries = revTab === 'daily7' ? daily7Series
+    : revTab === 'daily30' ? daily30Series
+      : revTab === 'weekly' ? weeklySeries : monthlySeries;
+  const pvc = d.paid_vs_comp || { paid: 0, complimentary: d.complimentary_today || 0 };
+  const pvcTotal = Math.max(1, pvc.paid + pvc.complimentary);
+  const trafficSeries = d.traffic_series || [];
 
   const methodPie = rev ? [
     { label: 'Cash', value: Number(rev.cash || 0) },
@@ -154,19 +165,26 @@ export default function Dashboard() {
       {/* Command Centre Header */}
       <div className="cc-hero">
         <div>
-          <div className="cc-eyebrow">Marble Arch Hotel Nairobi</div>
-          <h1 className="cc-title">Operations Command Centre</h1>
+          <div className="cc-eyebrow">Marble Arch Hotel Nairobi · {d.timezone || 'Africa/Nairobi'}</div>
+          <h1 className="cc-title">Executive Operations Command Centre</h1>
           <div className="cc-subtitle">
-            Live telemetry · {fmtD(new Date().toISOString().slice(0, 10))} · {d.my_shift ? `Active shift #${d.my_shift.id} (${d.my_shift.station})` : 'No open shift on this account'}
+            Business date: {fmtD(d.business_date || bizDate)} · {d.my_shift ? `Active shift #${d.my_shift.id} (${d.my_shift.station})` : 'No open shift on this account'}
           </div>
         </div>
         <div className="cc-hero-actions">
+          <input
+            type="date"
+            className="input cc-date-input"
+            aria-label="Dashboard business date"
+            value={bizDate}
+            onChange={e => { setBizDate(e.target.value); load(e.target.value); }}
+          />
           {has('sessions.entry') && (
             <Link className="btn btn-gold" to="/entry">
               <Icon name="carIn" size={16} /> New Entry
             </Link>
           )}
-          <button className="btn btn-ghost" onClick={() => { load(); loadActivity(actPage); }}>
+          <button className="btn btn-ghost" onClick={() => { load(bizDate); loadActivity(actPage); }}>
             <Icon name="refresh" size={15} /> Refresh
           </button>
         </div>
@@ -174,48 +192,39 @@ export default function Dashboard() {
 
       {error && <div className="alert alert-err" role="alert">{error}</div>}
 
-      {/* Executive KPI Section (8 real database metrics) */}
+      {/* Executive KPI Section (10 real database metrics) */}
       <section aria-label="Executive KPIs">
-        <div className="cc-kpi-grid">
+        <div className="cc-kpi-grid cc-kpi-grid-5">
           <div className={`cc-kpi cc-kpi-${occTone}`}>
             <div className="cc-kpi-top">
               <span className="cc-kpi-label">Currently Parked</span>
               <Icon name="parking" size={16} className="cc-kpi-icon" />
             </div>
             <div className="cc-kpi-val">{o.active_sessions}</div>
-            <div className="cc-kpi-meta">Live · {o.paid} paid · {o.monthly} monthly · {o.complimentary} comp</div>
+            <div className="cc-kpi-meta">{o.paid} paid · {o.monthly} monthly · {o.complimentary} comp</div>
           </div>
 
           <div className="cc-kpi">
             <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Entries Today</span>
+              <span className="cc-kpi-label">Entered Today</span>
               <Icon name="carIn" size={16} className="cc-kpi-icon" />
             </div>
             <div className="cc-kpi-val">{d.entered_today}</div>
-            <div className="cc-kpi-meta">Today · Avg stay {fmtDur(d.avg_duration_minutes || 0)}</div>
+            <div className="cc-kpi-meta">Avg stay {fmtDur(d.avg_duration_minutes || 0)}</div>
           </div>
 
           <div className="cc-kpi">
             <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Exits Today</span>
+              <span className="cc-kpi-label">Exited Today</span>
               <Icon name="carOut" size={16} className="cc-kpi-icon" />
             </div>
             <div className="cc-kpi-val">{d.exited_today}</div>
-            <div className="cc-kpi-meta">Today · {d.long_stay_count || 0} long-stay (24h+)</div>
-          </div>
-
-          <div className={`cc-kpi cc-kpi-${o.available === 0 ? 'err' : 'ok'}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Available Spaces</span>
-              <Icon name="grid" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{o.available}</div>
-            <div className="cc-kpi-meta">Of {usable} usable ({o.out_of_service} unavailable)</div>
+            <div className="cc-kpi-meta">{d.long_stay_count || 0} long-stay (24h+)</div>
           </div>
 
           <div className="cc-kpi cc-kpi-gold">
             <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Revenue Today</span>
+              <span className="cc-kpi-label">Verified Revenue</span>
               <Icon name="dollar" size={16} className="cc-kpi-icon" />
             </div>
             <div className="cc-kpi-val cc-kpi-money">
@@ -223,40 +232,67 @@ export default function Dashboard() {
             </div>
             <div className="cc-kpi-meta">
               {finRestricted
-                ? 'Requires finance permission'
-                : revDelta != null ? `${revDelta >= 0 ? '+' : ''}${revDelta}% vs yesterday` : 'Today · Excludes complimentary'}
+                ? 'Requires finance role'
+                : revDelta != null ? `${revDelta >= 0 ? '+' : ''}${revDelta}% vs yesterday` : 'Excludes complimentary'}
             </div>
+          </div>
+
+          <div className={`cc-kpi cc-kpi-${o.available === 0 ? 'err' : 'ok'}`}>
+            <div className="cc-kpi-top">
+              <span className="cc-kpi-label">Available Bays</span>
+              <Icon name="grid" size={16} className="cc-kpi-icon" />
+            </div>
+            <div className="cc-kpi-val">{o.available}</div>
+            <div className="cc-kpi-meta">Of {usable} usable ({o.out_of_service} OOS)</div>
+          </div>
+
+          <div className={`cc-kpi cc-kpi-${occTone}`}>
+            <div className="cc-kpi-top">
+              <span className="cc-kpi-label">Occupied Bays</span>
+              <Icon name="sliders" size={16} className="cc-kpi-icon" />
+            </div>
+            <div className="cc-kpi-val">{o.occupied}</div>
+            <div className="cc-kpi-meta">{occPct}% usable utilization</div>
+          </div>
+
+          <div className="cc-kpi">
+            <div className="cc-kpi-top">
+              <span className="cc-kpi-label">Complimentary</span>
+              <Icon name="gift" size={16} className="cc-kpi-icon" />
+            </div>
+            <div className="cc-kpi-val">{d.complimentary_today ?? 0}</div>
+            <div className="cc-kpi-meta">Authorized · KES 0 revenue</div>
+          </div>
+
+          <div className="cc-kpi">
+            <div className="cc-kpi-top">
+              <span className="cc-kpi-label">Monthly Subscribers</span>
+              <Icon name="calendar" size={16} className="cc-kpi-icon" />
+            </div>
+            <div className="cc-kpi-val">{d.monthly.active}</div>
+            <div className="cc-kpi-meta">{d.monthly.expiring?.length || 0} expiring in 7d</div>
           </div>
 
           <div className={`cc-kpi ${!finRestricted && (rev?.outstanding || 0) > 0 ? 'cc-kpi-warn' : ''}`}>
             <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Outstanding Payments</span>
+              <span className="cc-kpi-label">Outstanding</span>
               <Icon name="receipt" size={16} className="cc-kpi-icon" />
             </div>
             <div className="cc-kpi-val cc-kpi-money">
               {finRestricted ? 'Restricted' : fmtMoney(rev?.outstanding || 0, cur)}
             </div>
             <div className="cc-kpi-meta">
-              {finRestricted ? 'Requires finance permission' : `${rev?.outstanding_count || 0} active unpaid ticket(s)`}
+              {finRestricted ? 'Requires finance role' : `${rev?.outstanding_count || 0} unpaid active ticket(s)`}
             </div>
           </div>
 
-          <div className="cc-kpi">
+          <div className={`cc-kpi cc-kpi-${d.my_shift ? 'ok' : 'warn'}`}>
             <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Monthly Customers</span>
-              <Icon name="calendar" size={16} className="cc-kpi-icon" />
+              <span className="cc-kpi-label">Current Shift</span>
+              <Icon name="clock" size={16} className="cc-kpi-icon" />
             </div>
-            <div className="cc-kpi-val">{d.monthly.active}</div>
-            <div className="cc-kpi-meta">Active · {d.monthly.expiring?.length || 0} expiring in 7d</div>
-          </div>
-
-          <div className={`cc-kpi cc-kpi-${d.active_attendants > 0 ? 'ok' : 'warn'}`}>
-            <div className="cc-kpi-top">
-              <span className="cc-kpi-label">Active Attendants</span>
-              <Icon name="users" size={16} className="cc-kpi-icon" />
-            </div>
-            <div className="cc-kpi-val">{d.active_attendants ?? 0}</div>
-            <div className="cc-kpi-meta">Open shift(s) right now</div>
+            <div className="cc-kpi-val cc-kpi-money">{d.my_shift ? `Open #${d.my_shift.id}` : 'Closed'}</div>
+            <div className="cc-kpi-meta">{d.active_attendants ?? 0} staff on shift now</div>
           </div>
         </div>
       </section>
@@ -350,7 +386,7 @@ export default function Dashboard() {
               <div className="muted">Settled cash, M-Pesa & card collections · Complimentary parking excluded from revenue</div>
             </div>
             <div className="cc-seg" role="tablist" aria-label="Revenue chart timeframe">
-              {(['daily', 'weekly', 'monthly'] as const).map(tab => (
+              {(['daily7', 'daily30', 'weekly', 'monthly'] as const).map(tab => (
                 <button
                   key={tab}
                   role="tab"
@@ -358,30 +394,30 @@ export default function Dashboard() {
                   className={`cc-seg-btn ${revTab === tab ? 'on' : ''}`}
                   onClick={() => setRevTab(tab)}
                 >
-                  {tab === 'daily' ? 'Daily (14d)' : tab === 'weekly' ? 'Weekly (8w)' : 'Monthly (6m)'}
+                  {tab === 'daily7' ? '7 Days' : tab === 'daily30' ? '30 Days' : tab === 'weekly' ? 'Weekly (8w)' : 'Monthly (6m)'}
                 </button>
               ))}
             </div>
           </div>
 
           <div className="cc-rev-strip">
-            <div className="cc-rev-cell"><span>Today</span><b>{fmtMoney(rev.today, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Yesterday</span><b>{fmtMoney(rev.yesterday, cur)}</b></div>
+            <div className="cc-rev-cell"><span>Selected Day</span><b>{fmtMoney(rev.today, cur)}</b></div>
+            <div className="cc-rev-cell"><span>Previous Day</span><b>{fmtMoney(rev.yesterday, cur)}</b></div>
             <div className="cc-rev-cell"><span>7-Day Total</span><b>{fmtMoney(rev.week, cur)}</b></div>
             <div className="cc-rev-cell"><span>Month to Date</span><b className="txt-gold">{fmtMoney(rev.month, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Refunds (Today)</span><b className={rev.refunds_today > 0 ? 'txt-err' : ''}>{fmtMoney(rev.refunds_today, cur)}</b></div>
-            <div className="cc-rev-cell"><span>Complimentary Today</span><b>{rev.complimentary_today} vehicle(s)</b></div>
+            <div className="cc-rev-cell"><span>Refunds (Day)</span><b className={rev.refunds_today > 0 ? 'txt-err' : ''}>{fmtMoney(rev.refunds_today, cur)}</b></div>
+            <div className="cc-rev-cell"><span>Complimentary</span><b>{rev.complimentary_today} vehicle(s)</b></div>
           </div>
 
           <div className="cc-grid-rev-charts">
             <div className="cc-chart-box">
-              <div className="cc-chart-sub">{revTab === 'daily' ? 'Daily collections (last 14 days)' : revTab === 'weekly' ? 'Weekly collections (last 8 weeks)' : 'Monthly collections (last 6 months)'}</div>
+              <div className="cc-chart-sub">{revTab === 'daily7' ? 'Daily collections (last 7 days)' : revTab === 'daily30' ? 'Daily collections (last 30 days)' : revTab === 'weekly' ? 'Weekly collections (last 8 weeks)' : 'Monthly collections (last 6 months)'}</div>
               {activeChartSeries.length === 0 || activeChartSeries.every((x: any) => x.value === 0)
                 ? <Empty title="No revenue recorded in this period" />
                 : <BarChart data={activeChartSeries} goldLast />}
             </div>
             <div className="cc-chart-box">
-              <div className="cc-chart-sub">Today's payment method breakdown ({cur})</div>
+              <div className="cc-chart-sub">Payment method breakdown ({cur})</div>
               <PieChart
                 data={methodPie}
                 center={rev.today > 0 ? `${Math.round(rev.today)}` : '0'}
@@ -395,6 +431,58 @@ export default function Dashboard() {
           </div>
         </section>
       )}
+
+      {/* Traffic Trends, Paid vs Complimentary & Monthly Performance */}
+      <div className="cc-grid-3">
+        <section className="cc-panel" aria-label="Daily entry and exit trends">
+          <div className="cc-panel-head"><h3>7-Day Entry & Exit Trends</h3></div>
+          <div className="cc-trend-bars">
+            {trafficSeries.map((r: any) => {
+              const mx = Math.max(1, ...trafficSeries.map((x: any) => Math.max(x.entries || 0, x.exits || 0)));
+              return (
+                <div key={r.d} className="cc-trend-col" title={`${fmtD(r.d)}: ${r.entries} entries, ${r.exits} exits`}>
+                  <div className="cc-trend-pair">
+                    <i className="cc-tb-in" style={{ height: `${Math.max(4, Math.round(((r.entries || 0) / mx) * 100))}%` }} />
+                    <i className="cc-tb-out" style={{ height: `${Math.max(4, Math.round(((r.exits || 0) / mx) * 100))}%` }} />
+                  </div>
+                  <span>{fmtD(r.d).slice(0, 2)}</span>
+                </div>
+              );
+            })}
+          </div>
+          <div className="cc-trend-legend">
+            <span><i className="sw sw-occupied" />Entries</span>
+            <span><i className="sw sw-available" />Exits</span>
+          </div>
+        </section>
+
+        <section className="cc-panel" aria-label="Paid versus complimentary vehicles">
+          <div className="cc-panel-head"><h3>Paid vs Complimentary</h3></div>
+          <div className="cc-split-bar">
+            <div className="cc-split-paid" style={{ width: `${Math.round((pvc.paid / pvcTotal) * 100)}%` }} />
+            <div className="cc-split-comp" style={{ width: `${Math.round((pvc.complimentary / pvcTotal) * 100)}%` }} />
+          </div>
+          <div className="cc-occ-stats" style={{ marginTop: 14 }}>
+            <div className="cc-occ-row"><span>Paid entries</span><b>{pvc.paid}</b></div>
+            <div className="cc-occ-row"><span>Complimentary</span><b className="txt-gold">{pvc.complimentary}</b></div>
+            <div className="cc-occ-row"><span>Pending approvals</span><b>{(d.approvals?.pending_discounts || 0) + (d.approvals?.pending_refunds || 0)}</b></div>
+          </div>
+        </section>
+
+        <section className="cc-panel" aria-label="Monthly subscription performance">
+          <div className="cc-panel-head">
+            <h3>Monthly Subscriptions</h3>
+            {has('monthly.view') && <Link className="link" to="/monthly">Manage →</Link>}
+          </div>
+          <div className="cc-occ-stats">
+            <div className="cc-occ-row"><span>Active subscribers</span><b className="txt-ok">{d.monthly.active}</b></div>
+            <div className="cc-occ-row"><span>New this month</span><b>{d.monthly.new_this_month ?? 0}</b></div>
+            <div className="cc-occ-row"><span>Expiring in 7 days</span><b className="txt-gold">{d.monthly.expiring?.length || 0}</b></div>
+            <div className="cc-occ-row"><span>Expired</span><b>{d.monthly.expired}</b></div>
+            {!finRestricted && <div className="cc-occ-row"><span>Revenue (MTD)</span><b className="txt-gold">{fmtMoney(d.monthly.revenue_month || 0, cur)}</b></div>}
+          </div>
+        </section>
+      </div>
 
       {/* Live Vehicle Activity Table */}
       {has('sessions.view') && (

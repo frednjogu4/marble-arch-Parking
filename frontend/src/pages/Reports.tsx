@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { get, downloadCsv, todayStr, fmtMoney, fmtDT, fmtD, errMsg } from '../api';
 import { useAuth } from '../auth';
 import { useToast, Field, Badge, Empty, CenterSpin, statusTone, ShareFallbackModal } from '../ui';
@@ -33,7 +34,18 @@ export default function Reports() {
   const toast = useToast();
   const settings = useSettings();
   const cur = settings?.currency || 'KES';
-  const [sel, setSel] = useState(REPORTS[0]);
+  const [params] = useSearchParams();
+  const [sel, setSel] = useState(() => {
+    const r = params.get('r');
+    return REPORTS.find(x => x.id === r) || REPORTS[0];
+  });
+  useEffect(() => {
+    const r = params.get('r');
+    if (r) {
+      const m = REPORTS.find(x => x.id === r);
+      if (m) setSel(m);
+    }
+  }, [params]);
   const [from, setFrom] = useState(todayStr());
   const [to, setTo] = useState(todayStr());
   const [userId, setUserId] = useState('');

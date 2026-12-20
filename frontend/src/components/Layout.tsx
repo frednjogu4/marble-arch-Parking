@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth';
 import { get, post, listOutbox, onOutboxChange, syncOutbox, removeOutbox, type OutboxItem } from '../api';
 import { useToast, Modal, Field, Badge } from '../ui';
@@ -15,63 +15,71 @@ interface NavGroup { code: string; title: string; items: NavItem[] }
 
 const NAV_GROUPS: NavGroup[] = [
   {
-    code: '01',
+    code: 'A',
     title: 'OVERVIEW',
     items: [
-      { to: '/', label: 'Dashboard', icon: 'dashboard', perms: ['dashboard.view'], matchEnd: true },
+      { to: '/', label: 'Executive Dashboard', icon: 'dashboard', perms: ['dashboard.view'], matchEnd: true },
       { to: '/notifications', label: 'Notifications', icon: 'bell', perms: ['notifications.view', 'dashboard.view'] }
     ]
   },
   {
-    code: '02',
-    title: 'GATE OPERATIONS',
+    code: 'B',
+    title: 'PARKING OPERATIONS',
     items: [
       { to: '/entry', label: 'Vehicle Entry', icon: 'carIn', perms: ['sessions.entry'] },
       { to: '/exit', label: 'Vehicle Exit', icon: 'carOut', perms: ['sessions.exit'] },
-      { to: '/live', label: 'Live Parking', icon: 'grid', perms: ['spaces.view', 'sessions.view'] },
-      { to: '/validations', label: 'Validations', icon: 'ticket', perms: ['validations.view'] },
-      { to: '/parking', label: 'Ticket Lookup', icon: 'parking', perms: ['sessions.view'] }
+      { to: '/parking', label: 'Active Vehicles', icon: 'parking', perms: ['sessions.view'] },
+      { to: '/live', label: 'Live Parking Map', icon: 'grid', perms: ['spaces.view', 'sessions.view'] },
+      { to: '/parking?tab=history', label: 'Vehicle History', icon: 'history', perms: ['sessions.view'] }
     ]
   },
   {
-    code: '03',
-    title: 'REVENUE & FINANCE',
+    code: 'C',
+    title: 'CUSTOMERS & PERMITS',
+    items: [
+      { to: '/customers', label: 'Customer Management', icon: 'users', perms: ['customers.view'] },
+      { to: '/monthly', label: 'Monthly Parking', icon: 'calendar', perms: ['monthly.view'] },
+      { to: '/validations?type=guest', label: 'Hotel Guest Validation', icon: 'building', perms: ['validations.view'] },
+      { to: '/validations?type=restaurant', label: 'Restaurant Validation', icon: 'utensils', perms: ['validations.view'] },
+      { to: '/validations?type=conference', label: 'Conference Validation', icon: 'briefcase', perms: ['validations.view'] },
+      { to: '/promotions?tab=comp', label: 'Complimentary Parking', icon: 'gift', perms: ['complimentary.view', 'discounts.apply', 'promotions.manage'] }
+    ]
+  },
+  {
+    code: 'D',
+    title: 'FINANCE',
     items: [
       { to: '/payments', label: 'Payments', icon: 'card', perms: ['payments.view'] },
-      { to: '/shifts', label: 'Shifts', icon: 'clock', perms: ['shifts.view'] },
-      { to: '/reconciliation', label: 'Reconciliation', icon: 'scale', perms: ['recon.view'] },
+      { to: '/payments?tab=mpesa', label: 'M-Pesa Transactions', icon: 'smartphone', perms: ['mpesa.view', 'payments.view'] },
+      { to: '/payments?tab=refunds', label: 'Refunds', icon: 'rotateCcw', perms: ['payments.view'] },
+      { to: '/shifts', label: 'Shift Management', icon: 'clock', perms: ['shifts.view'] },
+      { to: '/reconciliation', label: 'Daily Reconciliation', icon: 'scale', perms: ['recon.view'] },
       { to: '/reports', label: 'Financial Reports', icon: 'chart', perms: ['reports.view'] },
-      { to: '/daily', label: 'Daily Report', icon: 'fileText', perms: ['reports.view', 'access.view'] },
-      { to: '/promotions', label: 'Promotions', icon: 'tag', perms: ['discounts.apply', 'promotions.manage'] }
+      { to: '/billing', label: 'Billing & Invoices', icon: 'receipt', perms: ['billing.view'] },
+      { to: '/settlement', label: 'Settlement', icon: 'dollar', perms: ['settlement.view'] }
     ]
   },
   {
-    code: '04',
-    title: 'CUSTOMERS',
+    code: 'E',
+    title: 'MANAGEMENT & CONTROL',
     items: [
-      { to: '/customers', label: 'Customer Records', icon: 'users', perms: ['customers.view'] },
-      { to: '/monthly', label: 'Monthly Parking', icon: 'calendar', perms: ['monthly.view'] },
-      { to: '/customers?view=history', label: 'Customer History', icon: 'history', perms: ['customers.view', 'sessions.view'] }
+      { to: '/promotions?tab=discounts', label: 'Supervisor Approvals', icon: 'checkSquare', perms: ['discounts.approve', 'discounts.apply'] },
+      { to: '/daily', label: 'Controller Reports', icon: 'fileText', perms: ['reports.view', 'access.view'] },
+      { to: '/audit', label: 'Audit Logs', icon: 'shield', perms: ['audit.view'] },
+      { to: '/reports?r=occupancy', label: 'Operational Analytics', icon: 'sliders', perms: ['reports.view'] },
+      { to: '/access', label: 'Access Control', icon: 'key', perms: ['access.view'] }
     ]
   },
   {
-    code: '05',
+    code: 'F',
     title: 'ADMINISTRATION',
     items: [
-      { to: '/users', label: 'Users and Roles', icon: 'users', perms: ['users.view'] },
-      { to: '/access', label: 'Access Control', icon: 'shield', perms: ['access.view'] },
-      { to: '/audit', label: 'Audit Logs', icon: 'fileText', perms: ['audit.view'] }
-    ]
-  },
-  {
-    code: '06',
-    title: 'CONFIGURATION',
-    items: [
-      { to: '/settings', label: 'System Settings', icon: 'settings', perms: ['settings.view'] },
-      { to: '/billing', label: 'Billing & Invoices', icon: 'receipt', perms: ['billing.view'] },
-      { to: '/settlement', label: 'Settlement', icon: 'dollar', perms: ['settlement.view'] },
+      { to: '/users', label: 'User Management', icon: 'users', perms: ['users.view'] },
+      { to: '/users?tab=roles', label: 'Roles and Permissions', icon: 'shield', perms: ['users.view'] },
       { to: '/rates', label: 'Parking Rates', icon: 'tag', perms: ['settings.view'] },
-      { to: '/backups', label: 'Backup Management', icon: 'database', perms: ['settings.manage'] }
+      { to: '/live?manage=1', label: 'Parking Bays', icon: 'grid', perms: ['spaces.manage', 'spaces.view'] },
+      { to: '/settings', label: 'Hotel Settings', icon: 'settings', perms: ['settings.view'] },
+      { to: '/backups', label: 'Integration & Backups', icon: 'database', perms: ['settings.manage'] }
     ]
   }
 ];
@@ -146,6 +154,7 @@ export default function Layout() {
   const { user, has, logout, noLogin } = useAuth();
   const toast = useToast();
   const nav = useNavigate();
+  const loc = useLocation();
   const [settings, setSettings] = useState<HotelSettings | null>(null);
   const [sideOpen, setSideOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -225,6 +234,25 @@ export default function Layout() {
     .map(g => ({ ...g, items: g.items.filter(n => has(...n.perms)) }))
     .filter(g => g.items.length > 0);
 
+  const curFull = loc.pathname + loc.search;
+  let activeGroup = 'OVERVIEW';
+  let activeLabel = 'Executive Dashboard';
+  for (const g of visibleGroups) {
+    for (const it of g.items) {
+      if (it.to === curFull || (it.to === loc.pathname && !loc.search)) {
+        activeGroup = g.title;
+        activeLabel = it.label;
+        break;
+      }
+    }
+  }
+  if (activeLabel === 'Executive Dashboard' && loc.pathname !== '/') {
+    for (const g of visibleGroups) {
+      const m = g.items.find(it => it.to.split('?')[0] === loc.pathname);
+      if (m) { activeGroup = g.title; activeLabel = m.label; break; }
+    }
+  }
+
   return (
     <SettingsCtx.Provider value={settings as any}>
       <div className={`app-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
@@ -263,7 +291,10 @@ export default function Layout() {
                     key={n.to + n.label}
                     to={n.to}
                     end={Boolean(n.matchEnd)}
-                    className={({ isActive }) => 'nav-link' + (isActive && !n.to.includes('?') ? ' active' : '')}
+                    className={() => {
+                      const active = n.to === curFull || (n.to === loc.pathname && (!loc.search || (n.to === '/' && loc.pathname === '/')));
+                      return 'nav-link' + (active ? ' active' : '');
+                    }}
                     title={collapsed ? n.label : undefined}
                     onClick={() => setSideOpen(false)}
                   >
@@ -403,6 +434,14 @@ export default function Layout() {
           )}
 
           <main className="content">
+            <nav className="cc-breadcrumb no-print" aria-label="Breadcrumb">
+              <span className="cc-bc-root">Marble Arch Hotel</span>
+              <span className="cc-bc-sep">/</span>
+              <span className="cc-bc-group">{activeGroup}</span>
+              <span className="cc-bc-sep">/</span>
+              <span className="cc-bc-cur">{activeLabel}</span>
+              <span className="cc-bc-tz">EAT (UTC+3)</span>
+            </nav>
             <Outlet />
           </main>
 

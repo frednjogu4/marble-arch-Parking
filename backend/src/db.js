@@ -726,6 +726,7 @@ async function openDatabase(dbPath) {
   try {
     await seed(db);
     migrate(db);
+    ensureRoleRows(db);
   } catch (error) {
     db.close();
     throw error;
@@ -734,6 +735,33 @@ async function openDatabase(dbPath) {
     try { fs.unlinkSync(dbPath + suffix); } catch {}
   }
   return db;
+}
+
+function ensureRoleRows(db) {
+  // Non-destructively insert any newly introduced roles (e.g. Accountant, Auditor)
+  // and their permission mappings on already-seeded databases without altering existing users.
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    const insRole = db.prepare('INSERT OR IGNORE INTO roles (name, description, created_at) VALUES (?,?,?)');
+    const getRole = db.prepare('SELECT id FROM roles WHERE name = ?');
+    const insPerm = db.prepare('INSERT OR IGNORE INTO permissions (code, description) VALUES (?,?)');
+    const getPerm = db.prepare('SELECT id FROM permissions WHERE code = ?');
+    const insRP = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?,?)');
+    for (const [code, desc] of PERMISSIONS) insPerm.run(code, desc);
+    for (const [name, list] of Object.entries(ROLE_PERMS)) {
+      const existing = getRole.get(name);
+      if (existing) continue;
+      insRole.run(name, name, now);
+      const role = getRole.get(name);
+      if (!role) continue;
+      const expanded = list.includes('*') ? PERMISSIONS.map(p => p[0]) : list;
+      for (const code of expanded) {
+        const p = getPerm.get(code);
+        if (p) insRP.run(role.id, p.id);
+      }
+    }
+  });
+  tx();
 }
 
 function checkDatabaseHealth(db, dbPath) {
