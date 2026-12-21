@@ -25,6 +25,7 @@ COPY backend/package*.json ./backend/
 RUN cd backend && npm ci --omit=dev --no-audit --no-fund
 
 COPY backend/src ./backend/src
+COPY backend/scripts ./backend/scripts
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
 # /data is the persistent-volume mount point (Railway volume / docker -v).

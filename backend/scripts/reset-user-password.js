@@ -111,7 +111,7 @@ function promptHidden(question) {
   const hash = await hashPassword(String(p1));
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?')
+    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, token_version = COALESCE(token_version, 1) + 1, updated_at = ? WHERE id = ?')
       .run(hash, now, user.id);
     db.prepare(`INSERT INTO audit_logs (user_id, username, role, action, module, record_id, new_value, created_at)
       VALUES (?,?,?,?,?,?,?,?)`)
